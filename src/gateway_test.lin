@@ -1,0 +1,98 @@
+@file:When(BuildTarget.IS_TEST)
+
+import gzip
+import std.http
+import std.strings
+import std.testing
+
+fun TestReq(method: String, path: String) -> http.Request {
+	http.Request{
+		method: method
+		path: path
+		headers: [:]
+		body: ""
+	}
+}
+
+fun BytesToString(bytes: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < bytes.Len() {
+		sb.AppendByte(bytes[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+@Test
+fun TestGatewayHealthAuthMetricsAndGzip(t: ^testing.Test) {
+	let gw = match NewGateway(DefaultConfig()) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail("NewGateway failed: " + e)
+			return
+		}
+	}
+
+	let health = gw.router.Dispatch(TestReq("GET", "/health"))
+	t.Equal(health.status, 200)
+	t.Assert(health.body.Contains("\"status\":\"ok\""), "health body must report ok")
+
+	// Unauthenticated echo is rejected and counted as an error.
+	let denied = gw.router.Dispatch(TestReq("POST", "/api/v1/echo"))
+	t.Equal(denied.status, 401)
+	t.Assert(gw.errors.GetWith(["method": "POST", "path": "/api/v1/echo"]) >= 1.0, "401 must increment error counter")
+
+	// Obtain a token and call the authenticated route with gzip negotiation.
+	let tokResp = gw.router.Dispatch(TestReq("GET", "/api/v1/token?sub=alice"))
+	t.Equal(tokResp.status, 200)
+	let tokBody = tokResp.body
+	let start = tokBody.IndexOf("\"token\":\"")
+	if start < 0 {
+		t.Fail("token response missing token field")
+		return
+	}
+	let tokStart = start + 9
+	let rest = tokBody.Slice(tokStart, tokBody.Len())
+	let relEnd = rest.IndexOf("\"")
+	if relEnd < 0 {
+		t.Fail("token response unterminated")
+		return
+	}
+	let tokEnd = tokStart + relEnd
+	let token = tokBody.Slice(tokStart, tokEnd)
+
+	var echoReq = http.Request{
+		method: "POST"
+		path: "/api/v1/echo"
+		headers: [:]
+		body: "hello"
+	}
+	echoReq.headers.Set("Authorization", "Bearer " + token)
+	echoReq.headers.Set("Accept-Encoding", "gzip")
+	let echoed = gw.router.Dispatch(echoReq)
+	t.Equal(echoed.status, 200)
+	t.Equal(echoed.headers.GetOr("Content-Encoding", ""), "gzip")
+	let raw: List[U8] = []
+	var i = 0
+	for i < echoed.body.Len() {
+		raw.Push(echoed.body.ByteAt(i))
+		i += 1
+	}
+	let decoded = match gzip.GzipDecompress(raw) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("gzip decompress failed: " + e)
+			return
+		}
+	}
+	t.Assert(decoded.Len() > 0, "gzip response must decompress")
+	let decodedText = BytesToString(decoded)
+	t.Assert(decodedText.Contains("\"sub\":\"alice\""), "decoded body must include verified subject")
+	t.Assert(decodedText.Contains("\"body\":\"hello\""), "decoded body must echo request payload")
+	t.Assert(echoed.headers.GetOr("X-Request-Id", "").Len() > 0, "response must carry request id")
+
+	let metrics = gw.router.Dispatch(TestReq("GET", "/metrics"))
+	t.Equal(metrics.status, 200)
+	t.Assert(metrics.body.Contains("gateway_http_requests_total"), "metrics must expose request counter")
+}

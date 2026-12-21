@@ -1,0 +1,207 @@
+//! Pure-Lin API gateway example.
+//!
+//! Demonstrates a production-style `std.http` service built from community packages:
+//! routing + middlewares (`router`), HS256 Bearer authentication (`jwt`), gzip response
+//! negotiation (`gzip`), Prometheus exposition (`prometheus`), ULID request IDs (`ulid`),
+//! and `.env` configuration (`dotenv`).
+
+import dotenv
+import gzip
+import jwt
+import prometheus
+import router
+import std.http
+import std.os
+import std.strings
+import ulid
+
+pub struct GatewayConfig {
+	pub port: I64
+	pub secret: String
+	pub serviceName: String
+}
+
+pub fun DefaultConfig() -> GatewayConfig {
+	GatewayConfig{
+		port: 8080
+		secret: "change-me-in-production"
+		serviceName: "lin-api-gateway"
+	}
+}
+
+/// Loads `APP_PORT`, `APP_SECRET`, and `APP_NAME` from `.env` (falling back to defaults).
+pub fun LoadConfig(envPath: String) -> GatewayConfig {
+	let env = match dotenv.LoadFile(envPath) {
+		.Ok(v) => v
+		.Err(_) => dotenv.Parse("")
+	}
+	let defaults = DefaultConfig()
+	let port = match I64.Parse(dotenv.GetOr(env, "APP_PORT", I64ToString(defaults.port))) {
+		.Some(v) => if v > 0 && v <= 65535 { v } else { defaults.port }
+		.None => defaults.port
+	}
+	GatewayConfig{
+		port: port
+		secret: dotenv.GetOr(env, "APP_SECRET", defaults.secret)
+		serviceName: dotenv.GetOr(env, "APP_NAME", defaults.serviceName)
+	}
+}
+
+pub struct Gateway {
+	pub router: router.Router
+	pub config: GatewayConfig
+	pub registry: prometheus.Registry
+	pub requests: prometheus.Counter
+	pub errors: prometheus.Counter
+}
+
+fun NewGateway(config: GatewayConfig) -> Gateway ! String {
+	let reg = try prometheus.Registry.WithOptions("gateway", ["service": config.serviceName])
+	let requests = try reg.Counter("http_requests_total", "Total HTTP requests handled.")
+	let errors = try reg.Counter("http_errors_total", "Total HTTP responses with status >= 400.")
+	var r = router.Router.New()
+	r.Use(router.RecoverMiddleware())
+	r.Use(router.CorsMiddleware("*"))
+	r.Use((ctx: router.Context, next: router.Handler) => {
+		let resp = next(ctx)
+		_ = requests.IncWith(["method": ctx.Method(), "path": ctx.path, "status": I64ToString(resp.status)])
+		if resp.status >= 400 {
+			_ = errors.IncWith(["method": ctx.Method(), "path": ctx.path])
+		}
+		resp
+	})
+	r.Use((ctx: router.Context, next: router.Handler) => {
+		let resp = next(ctx)
+		resp.headers.Set("X-Request-Id", ulid.New().ToString())
+		resp
+	})
+
+	r.Get("/health", (ctx: router.Context) => http.Response.Json("{\"status\":\"ok\",\"service\":\"" + config.serviceName + "\"}"))
+	r.Get("/metrics", (ctx: router.Context) => reg.HandleMetrics(ctx.req))
+	r.Get("/api/v1/items/:id", (ctx: router.Context) => {
+		let resp = http.Response.Json("{\"id\":\"" + ctx.Param("id") + "\",\"q\":\"" + ctx.QueryParam("q") + "\"}")
+		CompressIfAccepted(ctx.req, resp)
+	})
+	r.Post("/api/v1/echo", (ctx: router.Context) => {
+		let auth = ctx.Header("Authorization")
+		let token = match jwt.ExtractBearer(auth) {
+			.Ok(t) => t
+			.Err(_) => return http.Response.New(401, "Unauthorized", "{\"error\":\"missing bearer token\"}")
+		}
+		let opts = jwt.VerifyOptions{ allowedAlgs: [.HS256]; validateTime: true }
+		let decoded = match jwt.Verify(token, config.secret, opts) {
+			.Ok(d) => d
+			.Err(e) => return http.Response.New(401, "Unauthorized", "{\"error\":\"" + e + "\"}")
+		}
+		let resp = http.Response.Json("{\"sub\":\"" + decoded.claims.sub + "\",\"body\":\"" + EscapeJson(ctx.req.body) + "\"}")
+		CompressIfAccepted(ctx.req, resp)
+	})
+	r.Get("/api/v1/token", (ctx: router.Context) => {
+		let now = jwt.NowUnixSec()
+		let claims = jwt.Claims{
+			sub: ctx.QueryParamOr("sub", "demo")
+			iat: now
+			exp: now + 3600
+			iss: config.serviceName
+		}
+		let token = jwt.Sign(.HS256, claims, config.secret)
+		http.Response.Json("{\"token\":\"" + token + "\"}")
+	})
+	.Ok(Gateway{
+		router: r
+		config: config
+		registry: reg
+		requests: requests
+		errors: errors
+	})
+}
+
+pub fun EscapeJson(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < s.Len() {
+		let c = s.ByteAt(i)
+		if c == b'"' {
+			sb.Append("\\\"")
+		} else if c == b'\\' {
+			sb.Append("\\\\")
+		} else if c == b'\n' {
+			sb.Append("\\n")
+		} else if c == b'\r' {
+			sb.Append("\\r")
+		} else if c == b'\t' {
+			sb.Append("\\t")
+		} else {
+			sb.AppendByte(c)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+pub fun CompressIfAccepted(req: http.Request, resp: http.Response) -> http.Response {
+	var accept = req.headers.GetOr("Accept-Encoding", "")
+	if accept == "" {
+		let lower = req.headers.GetOr("accept-encoding", "")
+		if lower == "" { return resp }
+		accept = lower
+	}
+	if !ContainsFold(accept, "gzip") { return resp }
+	let compressed = gzip.GzipCompress(StringToBytes(resp.body))
+	resp.headers.Set("Content-Encoding", "gzip")
+	resp.headers.Set("Vary", "Accept-Encoding")
+	var out = resp
+	out.body = BytesToString(compressed)
+	out
+}
+
+fun ContainsFold(haystack: String, needle: String) -> Bool {
+	let h = haystack.ToLower()
+	let n = needle.ToLower()
+	if n.Len() == 0 { return true }
+	var i = 0
+	for i <= h.Len() - n.Len() {
+		if h.Slice(i, i + n.Len()) == n { return true }
+		i += 1
+	}
+	false
+}
+
+fun StringToBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	var i = 0
+	for i < s.Len() {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+fun BytesToString(bytes: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < bytes.Len() {
+		sb.AppendByte(bytes[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+pub fun Main() -> I64 {
+	let cfg = LoadConfig(".env")
+	let gw = match NewGateway(cfg) {
+		.Ok(g) => g
+		.Err(e) => {
+			Println("gateway init error: " + e)
+			return 1
+		}
+	}
+	Println("Lin API gateway listening on http://127.0.0.1:" + I64ToString(cfg.port))
+	match gw.router.Serve("127.0.0.1", cfg.port) {
+		.Ok(_) => 0
+		.Err(e) => {
+			Println("serve error: " + e)
+			1
+		}
+	}
+}
