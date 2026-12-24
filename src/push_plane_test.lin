@@ -1,0 +1,402 @@
+//! Loopback & adversarial tests for the `smart-socket@0.2.0` push plane (Spec 64 §5.1).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import jwt
+import smart_socket
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+fun PushTestReq(method: String, path: String) -> http.Request {
+	http.Request{
+		method: method
+		path: path
+		headers: [:]
+		body: ""
+	}
+}
+
+fun IssueTestJwt(secret: String, sub: String) -> String {
+	let now = jwt.NowUnixSec()
+	let claims = jwt.Claims{
+		sub: sub
+		iat: now
+		exp: now + 3600
+		iss: "lin-api-gateway"
+	}
+	jwt.Sign(.HS256, claims, secret)
+}
+
+fun StartEphemeralGateway(t: ^testing.Test, mutCfg: GatewayConfig) -> ?Gateway {
+	var cfg = mutCfg
+	cfg.pushPort = 0
+	cfg.enableDemoToken = true
+	let gw = match NewGateway(cfg) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail("NewGateway failed: " + e)
+			return .None
+		}
+	}
+	match gw.push.Start() {
+		.Ok(_) => .Some(gw)
+		.Err(e) => {
+			t.Fail("push.Start failed: " + e)
+			.None
+		}
+	}
+}
+
+fun DialRawPush(t: ^testing.Test, port: U16, timeoutMs: I64) -> ?net.TcpStream {
+	let addr = match net.SocketAddr.Parse("127.0.0.1:" + port.ToString()) {
+		.Some(a) => a
+		.None => {
+			t.Fail("bad loopback addr")
+			return .None
+		}
+	}
+	match net.TcpStream.Connect(addr) {
+		.Ok(s) => {
+			var st = s
+			st.SetReadTimeout(time.Duration.FromMillis(timeoutMs))
+			.Some(st)
+		}
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			.None
+		}
+	}
+}
+
+fun WritePushCmd(st: net.TcpStream, cmd: String) -> Bool {
+	var s = st
+	let wire = EncodePushFrame(cmd)
+	match s.Write(wire.AsSlice()) {
+		.Ok(n) => n == wire.Len()
+		.Err(_) => false
+	}
+}
+
+fun ReadPushFrame(st: net.TcpStream, timeoutMs: I64) -> ?String {
+	var s = st
+	s.SetReadTimeout(time.Duration.FromMillis(timeoutMs))
+	let deadline = smart_socket.NowMs() + timeoutMs
+	let buf = List[U8].WithCapacity(4096)
+	let tmp = List[U8].WithCapacity(1024)
+	for smart_socket.NowMs() < deadline {
+		if buf.Len() >= 4 {
+			let flen = buf[0] as I64 << 24 | buf[1] as I64 << 16 | buf[2] as I64 << 8 | buf[3] as I64
+			if buf.Len() >= 4 + flen {
+				return .Some(String.FromBytes(buf.AsSlice()[4..4 + flen]))
+			}
+		}
+		tmp.Clear()
+		match s.Read(tmp, 1024) {
+			.Ok(n) => {
+				if n == 0 { return .None }
+				buf.AppendSlice(tmp.AsSlice())
+			}
+			.Err(_) => {
+				if buf.Len() >= 4 {
+					let flen = buf[0] as I64 << 24 | buf[1] as I64 << 16 | buf[2] as I64 << 8 | buf[3] as I64
+					if buf.Len() >= 4 + flen {
+						return .Some(String.FromBytes(buf.AsSlice()[4..4 + flen]))
+					}
+				}
+			}
+		}
+	}
+	.None
+}
+
+fun WaitUntil(timeoutMs: I64, pred: () -> Bool) -> Bool {
+	let deadline = smart_socket.NowMs() + timeoutMs
+	for smart_socket.NowMs() < deadline {
+		if pred() { return true }
+		time.SleepMillis(10)
+	}
+	pred()
+}
+
+// #1: Fail-Closed auth guard on TCP commands.
+@Test
+fun TestPushAuthGuardAndFailClosed(t: ^testing.Test) {
+	let gw = match StartEphemeralGateway(t, DefaultConfig()) {
+		.Some(g) => g
+		.None => return
+	}
+	defer gw.push.Shutdown()
+	let st = match DialRawPush(t, gw.push.Port(), 1000) {
+		.Some(s) => s
+		.None => return
+	}
+	var conn = st
+	defer conn.Close()
+
+	t.Assert(WritePushCmd(conn, "PING"), "send PING")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "PONG")
+
+	// Unauthenticated SUB must fail closed.
+	t.Assert(WritePushCmd(conn, "SUB alerts"), "send unauth SUB")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "ERR unauthorized")
+	t.Equal(gw.push.RoomLen("alerts"), 0)
+
+	// Bogus JWT must be rejected.
+	t.Assert(WritePushCmd(conn, "AUTH bad.jwt.token"), "send bad AUTH")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "ERR invalid_token")
+
+	// Wrong-secret JWT must be rejected.
+	let wrongTok = IssueTestJwt("wrong-secret-key", "mallory")
+	t.Assert(WritePushCmd(conn, "AUTH " + wrongTok), "send wrong-key AUTH")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "ERR invalid_token")
+
+	// Valid HS256 JWT unlocks SUB.
+	let validTok = IssueTestJwt(gw.config.secret, "alice")
+	t.Assert(WritePushCmd(conn, "AUTH " + validTok), "send valid AUTH")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "OK auth:alice")
+
+	t.Assert(WritePushCmd(conn, "SUB alerts"), "send auth SUB")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "OK sub:alerts")
+	t.Equal(gw.push.RoomLen("alerts"), 1)
+}
+
+// #2: Room name injection & HTTP broadcast input validation.
+@Test
+fun TestPushRoomValidationAndHttpGuards(t: ^testing.Test) {
+	var cfg = DefaultConfig()
+	cfg.maxBodyBytes = 64
+	let gw = match StartEphemeralGateway(t, cfg) {
+		.Some(g) => g
+		.None => return
+	}
+	defer gw.push.Shutdown()
+	let st = match DialRawPush(t, gw.push.Port(), 1000) {
+		.Some(s) => s
+		.None => return
+	}
+	var conn = st
+	defer conn.Close()
+
+	let tok = IssueTestJwt(gw.config.secret, "alice")
+	t.Assert(WritePushCmd(conn, "AUTH " + tok), "auth")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "OK auth:alice")
+
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < 65 {
+		sb.Append("a")
+		i += 1
+	}
+	let tooLong = sb.Build()
+	t.Assert(WritePushCmd(conn, "SUB ../evil"), "bad room 1")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "ERR invalid_room")
+	t.Assert(WritePushCmd(conn, "SUB a b"), "bad room 2")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "ERR invalid_room")
+	t.Assert(WritePushCmd(conn, "SUB " + tooLong), "bad room 3")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "ERR invalid_room")
+
+	// Unknown command does not echo attacker payload.
+	t.Assert(WritePushCmd(conn, "DROP_TABLE secret_canary"), "unknown cmd")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "ERR unknown_command")
+
+	// HTTP /api/v1/broadcast guards: missing bearer -> 401, bad room -> 400, empty -> 400, oversized -> 413.
+	var noAuth = PushTestReq("POST", "/api/v1/broadcast?room=orders")
+	noAuth.body = "hello"
+	t.Equal(gw.router.Dispatch(noAuth).status, 401)
+
+	var badRoom = PushTestReq("POST", "/api/v1/broadcast?room=bad%20room")
+	badRoom.headers.Set("Authorization", "Bearer " + tok)
+	badRoom.body = "hello"
+	t.Equal(gw.router.Dispatch(badRoom).status, 400)
+
+	var emptyReq = PushTestReq("POST", "/api/v1/broadcast?room=orders")
+	emptyReq.headers.Set("Authorization", "Bearer " + tok)
+	emptyReq.body = ""
+	t.Equal(gw.router.Dispatch(emptyReq).status, 400)
+
+	var bigReq = PushTestReq("POST", "/api/v1/broadcast?room=orders")
+	bigReq.headers.Set("Authorization", "Bearer " + tok)
+	bigReq.body = tooLong
+	t.Equal(gw.router.Dispatch(bigReq).status, 413)
+}
+
+// #3: Per-session room cap prevents memory amplification.
+@Test
+fun TestPushPerSessionRoomLimit(t: ^testing.Test) {
+	var cfg = DefaultConfig()
+	cfg.pushMaxRoomsPerSession = 2
+	let gw = match StartEphemeralGateway(t, cfg) {
+		.Some(g) => g
+		.None => return
+	}
+	defer gw.push.Shutdown()
+	let st = match DialRawPush(t, gw.push.Port(), 1000) {
+		.Some(s) => s
+		.None => return
+	}
+	var conn = st
+	defer conn.Close()
+
+	let tok = IssueTestJwt(gw.config.secret, "bob")
+	t.Assert(WritePushCmd(conn, "AUTH " + tok), "auth")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "OK auth:bob")
+
+	t.Assert(WritePushCmd(conn, "SUB r1"), "sub r1")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "OK sub:r1")
+	t.Assert(WritePushCmd(conn, "SUB r2"), "sub r2")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "OK sub:r2")
+	// Duplicate subscribe is idempotent.
+	t.Assert(WritePushCmd(conn, "SUB r1"), "sub r1 dup")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "OK sub:r1")
+	// Third distinct room hits cap.
+	t.Assert(WritePushCmd(conn, "SUB r3"), "sub r3")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "ERR room_limit")
+	t.Equal(gw.push.RoomLen("r3"), 0)
+
+	// Unsubscribing frees a slot.
+	t.Assert(WritePushCmd(conn, "UNSUB r1"), "unsub r1")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "OK unsub:r1")
+	t.Assert(WritePushCmd(conn, "SUB r3"), "sub r3 retry")
+	t.Equal(ReadPushFrame(conn, 1000) ?? "", "OK sub:r3")
+	t.Equal(gw.push.RoomLen("r3"), 1)
+}
+
+// #4 + #5 + #6: 16 concurrent clients fan-out, Prometheus /metrics zero-PII sync, disconnect zero-leak.
+@Test
+fun TestPushBroadcast16MetricsAndCleanup(t: ^testing.Test) {
+	let gw = match StartEphemeralGateway(t, DefaultConfig()) {
+		.Some(g) => g
+		.None => return
+	}
+	defer gw.push.Shutdown()
+	let tok = IssueTestJwt(gw.config.secret, "alice")
+	let nClients: I64 = 16
+	let conns = List[net.TcpStream].WithCapacity(nClients)
+	var i: I64 = 0
+	for i < nClients {
+		match DialRawPush(t, gw.push.Port(), 2000) {
+			.Some(c) => {
+				t.Assert(WritePushCmd(c, "AUTH " + tok), "auth")
+				t.Equal(ReadPushFrame(c, 2000) ?? "", "OK auth:alice")
+				t.Assert(WritePushCmd(c, "SUB orders"), "sub orders")
+				t.Equal(ReadPushFrame(c, 2000) ?? "", "OK sub:orders")
+				conns.Push(c)
+			}
+			.None => return
+		}
+		i += 1
+	}
+	t.Equal(gw.push.RoomLen("orders"), nClients)
+	t.Equal(gw.push.TotalRooms(), 1)
+
+	// HTTP -> smart-socket zero-copy broadcast.
+	var bcast = PushTestReq("POST", "/api/v1/broadcast?room=orders")
+	bcast.headers.Set("Authorization", "Bearer " + tok)
+	bcast.body = "order-42-created"
+	let bResp = gw.router.Dispatch(bcast)
+	t.Equal(bResp.status, 200)
+	t.Assert(bResp.body.Contains("\"delivered\":16"), "must deliver to 16 subscribers")
+	t.Assert(bResp.body.Contains("\"from\":\"alice\""), "must echo sender sub")
+
+	var ci: I64 = 0
+	for ci < conns.Len() {
+		let got = ReadPushFrame(conns[ci], 2000) ?? ""
+		t.Assert(got.Contains("\"type\":\"broadcast\""), "frame type")
+		t.Assert(got.Contains("\"room\":\"orders\""), "frame room")
+		t.Assert(got.Contains("\"from\":\"alice\""), "frame from")
+		t.Assert(got.Contains("order-42-created"), "frame payload")
+		ci += 1
+	}
+
+	// #5: Unified Prometheus /metrics reflects exact push counts with zero PII labels.
+	let metrics = gw.router.Dispatch(PushTestReq("GET", "/metrics"))
+	t.Equal(metrics.status, 200)
+	t.Assert(metrics.body.Contains("gateway_push_active_sessions{service=\"lin-api-gateway\"} 16"), "active sessions gauge")
+	t.Assert(metrics.body.Contains("gateway_push_rooms{service=\"lin-api-gateway\"} 1"), "rooms gauge")
+	t.Assert(metrics.body.Contains("gateway_push_messages_out_total"), "messages out gauge")
+	t.Assert(!metrics.body.Contains("orders"), "metrics must not leak room names")
+	t.Assert(!metrics.body.Contains("alice"), "metrics must not leak usernames")
+
+	let stats = gw.router.Dispatch(PushTestReq("GET", "/api/v1/push/stats"))
+	t.Equal(stats.status, 200)
+	t.Assert(stats.body.Contains("\"activeSessions\":16"), "stats activeSessions")
+	t.Assert(stats.body.Contains("\"totalRooms\":1"), "stats totalRooms")
+
+	// #6: Disconnect cleanup leaves zero orphan sessions or rooms.
+	var di: I64 = 0
+	for di < conns.Len() {
+		var c = conns[di]
+		c.Close()
+		di += 1
+	}
+	let cleaned = WaitUntil(2000, () => gw.push.Snapshot().activeSessions == 0 && gw.push.RoomLen("orders") == 0 && gw.push.TotalRooms() == 0)
+	t.Assert(cleaned, "disconnect must clean all sessions and rooms")
+}
+
+// #7: Oversized malicious length header is isolated from healthy subscribers.
+@Test
+fun TestPushOversizedFrameIsolation(t: ^testing.Test) {
+	var cfg = DefaultConfig()
+	cfg.pushMaxFrameBytes = 1024
+	let gw = match StartEphemeralGateway(t, cfg) {
+		.Some(g) => g
+		.None => return
+	}
+	defer gw.push.Shutdown()
+	let tok = IssueTestJwt(gw.config.secret, "alice")
+
+	let good = match DialRawPush(t, gw.push.Port(), 1000) {
+		.Some(s) => s
+		.None => return
+	}
+	var goodConn = good
+	defer goodConn.Close()
+	t.Assert(WritePushCmd(goodConn, "AUTH " + tok), "good auth")
+	t.Equal(ReadPushFrame(goodConn, 1000) ?? "", "OK auth:alice")
+	t.Assert(WritePushCmd(goodConn, "SUB news"), "good sub")
+	t.Equal(ReadPushFrame(goodConn, 1000) ?? "", "OK sub:news")
+
+	let evil = match DialRawPush(t, gw.push.Port(), 1000) {
+		.Some(s) => s
+		.None => return
+	}
+	var evilConn = evil
+	defer evilConn.Close()
+	// Claim 10,000,000-byte payload (> 1024).
+	let evilHdr: List[U8] = [0x00u8, 0x98u8, 0x96u8, 0x80u8]
+	_ = evilConn.Write(evilHdr.AsSlice())
+	let sawErr = WaitUntil(1500, () => gw.push.Snapshot().decodeErrors >= 1)
+	t.Assert(sawErr, "malicious oversized frame must record decodeErrors")
+
+	// Healthy client continues receiving broadcasts cleanly.
+	var bcast = PushTestReq("POST", "/api/v1/broadcast?room=news")
+	bcast.headers.Set("Authorization", "Bearer " + tok)
+	bcast.body = "still-alive"
+	let resp = gw.router.Dispatch(bcast)
+	t.Equal(resp.status, 200)
+	t.Assert((ReadPushFrame(goodConn, 1500) ?? "").Contains("still-alive"), "healthy client receives broadcast")
+}
+
+// #8: Idle silent connection is evicted automatically by ReadIdle scanner.
+@Test
+fun TestPushReadIdleEviction(t: ^testing.Test) {
+	var cfg = DefaultConfig()
+	cfg.pushReadIdleMs = 120
+	let gw = match StartEphemeralGateway(t, cfg) {
+		.Some(g) => g
+		.None => return
+	}
+	defer gw.push.Shutdown()
+	let st = match DialRawPush(t, gw.push.Port(), 1000) {
+		.Some(s) => s
+		.None => return
+	}
+	var conn = st
+	defer conn.Close()
+	let seen = WaitUntil(1000, () => gw.push.Snapshot().activeSessions == 1)
+	t.Assert(seen, "session must be accepted")
+	let evicted = WaitUntil(1500, () => gw.push.Snapshot().activeSessions == 0)
+	t.Assert(evicted, "idle silent session must be evicted")
+}

@@ -83,6 +83,15 @@ version = "0.1.10"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
+name = "smart_socket"
+git = "https://github.com/lin-community/smart-socket.git"
+requested = "version:>=0.2.0"
+rev = "663e7b87e2ef84292c12e5f1b6598fed341aeb5a"
+pkg = "lin-community/smart-socket"
+version = "0.2.0"
+registry = "https://linlang-dev.github.io/packages"
+
+[[package]]
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
 requested = "version:>=0.3.6"

@@ -1,9 +1,11 @@
-//! Hardened pure-Lin API gateway example (Lin 0.21.0).
+//! Hardened dual-plane pure-Lin API gateway showcase (Lin 0.21.0 · v0.3.0).
 //!
-//! Demonstrates a production-style `std.http` service built from community packages:
-//! routing + middlewares (`router`), HS256 Bearer authentication (`jwt`), smart gzip
-//! negotiation (`gzip`), low-cardinality Prometheus metrics (`prometheus`), ULID
-//! request IDs (`ulid`), and `.env` configuration (`dotenv`).
+//! - L7 HTTP control plane (`std.http` + `router`): HS256 Bearer auth (`jwt`),
+//!   smart gzip negotiation (`gzip`), low-cardinality Prometheus metrics (`prometheus`),
+//!   ULID request IDs (`ulid`), and `.env` configuration (`dotenv`).
+//! - L4 TCP realtime push plane (`smart-socket@0.2.0`): length-prefixed framing,
+//!   Fail-Closed `AUTH`/`SUB`/`UNSUB`/`PING`, `SharedBytes` zero-copy room broadcast,
+//!   `DropNewest` backpressure, and automatic idle connection eviction.
 
 import dotenv
 import gzip
@@ -26,7 +28,16 @@ const ERR_MISSING_BEARER: String = "{\"error\":\"missing bearer token\"}"
 const ERR_INVALID_TOKEN: String = "{\"error\":\"invalid or expired token\"}"
 const ERR_DEMO_DISABLED: String = "{\"error\":\"demo token endpoint is disabled\"}"
 const ERR_INVALID_SUBJECT: String = "{\"error\":\"invalid subject\"}"
+const ERR_INVALID_ROOM: String = "{\"error\":\"invalid room name\"}"
+const ERR_EMPTY_BROADCAST: String = "{\"error\":\"broadcast payload must not be empty\"}"
 const ERR_RATE_LIMITED: String = "{\"error\":\"rate limit exceeded\"}"
+
+const DEFAULT_PUSH_HOST: String = "127.0.0.1"
+const DEFAULT_PUSH_PORT: I64 = 9000
+const DEFAULT_PUSH_MAX_SESSIONS: I64 = 4_096
+const DEFAULT_PUSH_MAX_FRAME_BYTES: I64 = 65_536
+const DEFAULT_PUSH_READ_IDLE_MS: I64 = 30_000
+const DEFAULT_PUSH_MAX_ROOMS: I64 = 16
 
 pub struct GatewayConfig {
 	pub host: String = "127.0.0.1"
@@ -39,6 +50,12 @@ pub struct GatewayConfig {
 	pub enableDemoToken: Bool = false
 	pub rateLimitBurst: I64 = 0
 	pub rateLimitPerSec: I64 = 0
+	pub pushHost: String = DEFAULT_PUSH_HOST
+	pub pushPort: I64 = DEFAULT_PUSH_PORT
+	pub pushMaxSessions: I64 = DEFAULT_PUSH_MAX_SESSIONS
+	pub pushMaxFrameBytes: I64 = DEFAULT_PUSH_MAX_FRAME_BYTES
+	pub pushReadIdleMs: I64 = DEFAULT_PUSH_READ_IDLE_MS
+	pub pushMaxRoomsPerSession: I64 = DEFAULT_PUSH_MAX_ROOMS
 }
 
 pub fun DefaultConfig() -> GatewayConfig {
@@ -81,6 +98,28 @@ pub fun LoadConfig(envPath: String) -> GatewayConfig {
 	}
 	let hostRaw = dotenv.GetOr(env, "APP_HOST", defaults.host).Trim()
 	let host = if hostRaw == "" { defaults.host } else { hostRaw }
+	let pushHostRaw = dotenv.GetOr(env, "PUSH_HOST", defaults.pushHost).Trim()
+	let pushHost = if pushHostRaw == "" { defaults.pushHost } else { pushHostRaw }
+	let pushPort = match I64.Parse(dotenv.GetOr(env, "PUSH_PORT", defaults.pushPort.ToString())) {
+		.Some(v) => if v >= -1 && v <= 65535 { v } else { defaults.pushPort }
+		.None => defaults.pushPort
+	}
+	let pushMaxSessions = match I64.Parse(dotenv.GetOr(env, "PUSH_MAX_SESSIONS", defaults.pushMaxSessions.ToString())) {
+		.Some(v) => if v >= 1 && v <= 100_000 { v } else { defaults.pushMaxSessions }
+		.None => defaults.pushMaxSessions
+	}
+	let pushMaxFrameBytes = match I64.Parse(dotenv.GetOr(env, "PUSH_MAX_FRAME_BYTES", defaults.pushMaxFrameBytes.ToString())) {
+		.Some(v) => if v >= 256 && v <= 1_048_576 { v } else { defaults.pushMaxFrameBytes }
+		.None => defaults.pushMaxFrameBytes
+	}
+	let pushReadIdleMs = match I64.Parse(dotenv.GetOr(env, "PUSH_READ_IDLE_MS", defaults.pushReadIdleMs.ToString())) {
+		.Some(v) => if v >= 0 && v <= 3_600_000 { v } else { defaults.pushReadIdleMs }
+		.None => defaults.pushReadIdleMs
+	}
+	let pushMaxRooms = match I64.Parse(dotenv.GetOr(env, "PUSH_MAX_ROOMS", defaults.pushMaxRoomsPerSession.ToString())) {
+		.Some(v) => if v >= 1 && v <= 128 { v } else { defaults.pushMaxRoomsPerSession }
+		.None => defaults.pushMaxRoomsPerSession
+	}
 	GatewayConfig{
 		host: host
 		port: port
@@ -92,6 +131,12 @@ pub fun LoadConfig(envPath: String) -> GatewayConfig {
 		enableDemoToken: ParseBoolOr(env, "ENABLE_DEMO_TOKEN", defaults.enableDemoToken)
 		rateLimitBurst: rateBurst
 		rateLimitPerSec: ratePerSec
+		pushHost: pushHost
+		pushPort: pushPort
+		pushMaxSessions: pushMaxSessions
+		pushMaxFrameBytes: pushMaxFrameBytes
+		pushReadIdleMs: pushReadIdleMs
+		pushMaxRoomsPerSession: pushMaxRooms
 	}
 }
 
@@ -163,6 +208,7 @@ def TokenBucket {
 pub struct Gateway {
 	pub router: router.Router
 	pub config: GatewayConfig
+	pub push: PushPlane
 	pub registry: prometheus.Registry
 	pub requests: prometheus.Counter
 	pub errors: prometheus.Counter
@@ -170,11 +216,24 @@ pub struct Gateway {
 
 /// Normalizes metric route labels to prevent unbounded cardinality from dynamic IDs.
 fun MetricRouteLabel(path: String) -> String {
-	if path == "/health" || path == "/readyz" || path == "/metrics" || path == "/api/v1/echo" || path == "/api/v1/token" {
+	if path == "/health" || path == "/readyz" || path == "/metrics" || path == "/api/v1/echo" || path == "/api/v1/token" || path == "/api/v1/broadcast" || path == "/api/v1/push/stats" {
 		return path
 	}
 	if path.StartsWith("/api/v1/items/") { return "/api/v1/items/:id" }
 	"other"
+}
+
+/// Shared HS256 Bearer verification helper reused across `/api/v1/echo` and `/api/v1/broadcast`.
+fun VerifyBearer(authHeader: String, secret: String) -> String ! http.Response {
+	let token = match jwt.ExtractBearer(authHeader) {
+		.Ok(t) => t
+		.Err(_) => return .Err(StaticJsonError(401, "Unauthorized", ERR_MISSING_BEARER))
+	}
+	let opts = jwt.VerifyOptions{ allowedAlgs: [.HS256]; validateTime: true }
+	match jwt.Verify(token, secret, opts) {
+		.Ok(decoded) => .Ok(decoded.claims.sub)
+		.Err(_) => .Err(StaticJsonError(401, "Unauthorized", ERR_INVALID_TOKEN))
+	}
 }
 
 fun IsValidRequestId(s: String) -> Bool {
@@ -222,6 +281,8 @@ fun NewGateway(config: GatewayConfig) -> Gateway ! String {
 		.Ok(v) => v
 		.Err(e) => return .Err(e.ToString())
 	}
+	let pushMetrics = try PushMetrics.Register(reg)
+	let push = PushPlane.New(config)
 	var r = router.Router.New()
 	r.Use(router.RecoverMiddleware())
 	if config.allowedOrigin != "" {
@@ -248,7 +309,7 @@ fun NewGateway(config: GatewayConfig) -> Gateway ! String {
 	if config.rateLimitBurst > 0 && config.rateLimitPerSec > 0 {
 		let limiter = TokenBucket.New(config.rateLimitBurst, config.rateLimitPerSec)
 		r.Use((ctx: router.Context, next: router.Handler) => {
-			if ctx.path == "/health" || ctx.path == "/readyz" || ctx.path == "/metrics" {
+			if ctx.path == "/health" || ctx.path == "/readyz" || ctx.path == "/metrics" || ctx.path == "/api/v1/push/stats" {
 				return next(ctx)
 			}
 			if !limiter.Allow() {
@@ -271,7 +332,16 @@ fun NewGateway(config: GatewayConfig) -> Gateway ! String {
 		_ = ctx
 		http.Response.Json(readyBody)
 	})
-	r.Get("/metrics", (ctx: router.Context) => reg.HandleMetrics(ctx.req))
+	r.Get("/metrics", (ctx: router.Context) => {
+		pushMetrics.Sync(push)
+		reg.HandleMetrics(ctx.req)
+	})
+	r.Get("/api/v1/push/stats", (ctx: router.Context) => {
+		_ = ctx
+		let snap = push.Snapshot()
+		let body = "{\"running\":" + push.IsRunning().ToString() + ",\"port\":" + (push.Port() as I64).ToString() + ",\"activeSessions\":" + snap.activeSessions.ToString() + ",\"totalAccepted\":" + snap.totalAccepted.ToString() + ",\"totalRooms\":" + push.TotalRooms().ToString() + ",\"messagesIn\":" + snap.messagesIn.ToString() + ",\"messagesOut\":" + snap.messagesOut.ToString() + ",\"bytesIn\":" + snap.bytesIn.ToString() + ",\"bytesOut\":" + snap.bytesOut.ToString() + ",\"droppedWrites\":" + snap.droppedWrites.ToString() + ",\"decodeErrors\":" + snap.decodeErrors.ToString() + "}"
+		http.Response.Json(body)
+	})
 	r.Get("/api/v1/items/:id", (ctx: router.Context) => {
 		let id = EscapeJson(ctx.Param("id"))
 		let q = EscapeJson(ctx.QueryParam("q"))
@@ -282,19 +352,34 @@ fun NewGateway(config: GatewayConfig) -> Gateway ! String {
 		if ctx.req.body.Len() > config.maxBodyBytes {
 			return StaticJsonError(413, "Payload Too Large", ERR_BODY_TOO_LARGE)
 		}
-		let auth = ctx.Header("Authorization")
-		let token = match jwt.ExtractBearer(auth) {
-			.Ok(t) => t
-			.Err(_) => return StaticJsonError(401, "Unauthorized", ERR_MISSING_BEARER)
+		let rawSub = match VerifyBearer(ctx.Header("Authorization"), config.secret) {
+			.Ok(s) => s
+			.Err(errResp) => return errResp
 		}
-		let opts = jwt.VerifyOptions{ allowedAlgs: [.HS256]; validateTime: true }
-		let decoded = match jwt.Verify(token, config.secret, opts) {
-			.Ok(d) => d
-			.Err(_) => return StaticJsonError(401, "Unauthorized", ERR_INVALID_TOKEN)
-		}
-		let sub = EscapeJson(decoded.claims.sub)
+		let sub = EscapeJson(rawSub)
 		let body = EscapeJson(ctx.req.body)
 		let resp = http.Response.Json("{\"sub\":\"" + sub + "\",\"body\":\"" + body + "\"}")
+		CompressIfAcceptedWith(ctx.req, resp, config.minGzipBytes)
+	})
+	let maxPushPayload = if config.maxBodyBytes < config.pushMaxFrameBytes { config.maxBodyBytes } else { config.pushMaxFrameBytes }
+	r.Post("/api/v1/broadcast", (ctx: router.Context) => {
+		if ctx.req.body.Len() > maxPushPayload {
+			return StaticJsonError(413, "Payload Too Large", ERR_BODY_TOO_LARGE)
+		}
+		let rawSub = match VerifyBearer(ctx.Header("Authorization"), config.secret) {
+			.Ok(s) => s
+			.Err(errResp) => return errResp
+		}
+		let room = ctx.QueryParamOr("room", "global").Trim()
+		if !IsValidRoomName(room) {
+			return StaticJsonError(400, "Bad Request", ERR_INVALID_ROOM)
+		}
+		if ctx.req.body.Len() == 0 {
+			return StaticJsonError(400, "Bad Request", ERR_EMPTY_BROADCAST)
+		}
+		let res = push.BroadcastRoom(room, rawSub, ctx.req.body)
+		let json = "{\"room\":\"" + EscapeJson(room) + "\",\"from\":\"" + EscapeJson(rawSub) + "\",\"delivered\":" + res.0.ToString() + ",\"roomSize\":" + res.1.ToString() + ",\"bytes\":" + res.2.ToString() + "}"
+		let resp = http.Response.Json(json)
 		CompressIfAcceptedWith(ctx.req, resp, config.minGzipBytes)
 	})
 	r.Get("/api/v1/token", (ctx: router.Context) => {
@@ -320,6 +405,7 @@ fun NewGateway(config: GatewayConfig) -> Gateway ! String {
 	.Ok(Gateway{
 		router: r
 		config: config
+		push: push
 		registry: reg
 		requests: requests
 		errors: errors
@@ -439,6 +525,16 @@ pub fun Main() -> I64 {
 			return 1
 		}
 	}
+	if cfg.pushPort >= 0 {
+		match gw.push.Start() {
+			.Ok(_) => Println("Lin push plane listening on tcp://" + cfg.pushHost + ":" + gw.push.Port().ToString())
+			.Err(e) => {
+				Println("push plane start error: " + e)
+				return 1
+			}
+		}
+	}
+	defer gw.push.Shutdown()
 	Println("Lin API gateway listening on http://" + cfg.host + ":" + cfg.port.ToString())
 	match gw.router.Serve(cfg.host, cfg.port) {
 		.Ok(_) => 0

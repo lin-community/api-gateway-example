@@ -1,0 +1,427 @@
+//! L4 TCP realtime push plane built on `smart-socket@0.2.0` (0 external deps).
+//!
+//! Wire framing: 4-byte big-endian length prefix + UTF-8 payload (`LengthFieldProtocol`).
+//! Commands (client -> gateway):
+//!   - `PING`            -> `PONG`
+//!   - `AUTH <jwt>`      -> `OK auth:<sub>` | `ERR invalid_token`
+//!   - `SUB <room>`      -> `OK sub:<room>` | `ERR unauthorized` | `ERR invalid_room` | `ERR room_limit`
+//!   - `UNSUB <room>`    -> `OK unsub:<room>` | `ERR unauthorized` | `ERR invalid_room`
+//! Downlink broadcast (gateway -> subscribers):
+//!   - `{"type":"broadcast","room":"...","from":"...","payload":"..."}` encoded once
+//!     into an immutable `smart_socket.SharedBytes` and fanned out with zero copying.
+
+import core.atomic
+import jwt
+import prometheus
+import smart_socket
+import std.strings
+
+const MAX_ROOM_NAME_LEN: I64 = 64
+
+/// Validates a room identifier against `[a-zA-Z0-9._-]{1,64}`.
+pub fun IsValidRoomName(room: String) -> Bool {
+	let n = room.Len()
+	if n == 0 || n > MAX_ROOM_NAME_LEN { return false }
+	var i: I64 = 0
+	for i < n {
+		let c = room.ByteAt(i)
+		let ok = c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c >= b'0' && c <= b'9' || c == b'.' || c == b'_' || c == b'-'
+		if !ok { return false }
+		i += 1
+	}
+	true
+}
+
+/// Encodes a UTF-8 payload with a 4-byte big-endian length header.
+pub fun EncodePushFrame(payload: String) -> List[U8] {
+	let raw = payload.Bytes()
+	let n = raw.Len()
+	let out = List[U8].WithCapacity(n + 4)
+	out.Push((n >> 24 & 0xff) as U8)
+	out.Push((n >> 16 & 0xff) as U8)
+	out.Push((n >> 8 & 0xff) as U8)
+	out.Push((n & 0xff) as U8)
+	out.AppendSlice(raw)
+	out
+}
+
+fun SendReply(sess: smart_socket.Session, text: String) {
+	let wire = EncodePushFrame(text)
+	_ = sess.Write(wire.AsSlice())
+}
+
+struct RoomState {
+	/// Maps `sessionId -> list of subscribed room names`.
+	bySession: Map[I64, List[String]]
+}
+
+struct RoomActionResult {
+	status: I64
+}
+
+const SUB_OK: I64 = 0
+const SUB_LIMIT: I64 = 1
+
+struct PushPlaneState {
+	server: smart_socket.QuickServer[List[U8]]
+	running: Bool
+	boundPort: U16
+}
+
+/// Realtime TCP push plane wrapping `smart-socket` `QuickServer`, `SessionHub`, and `MonitorPlugin`.
+pub struct PushPlane {
+	config: GatewayConfig
+	hub: smart_socket.SessionHub
+	monitor: smart_socket.MonitorPlugin[List[U8]]
+	rooms: Mutex[RoomState]
+	state: Mutex[PushPlaneState]
+	runningFlag: ^atomic.Bool
+	portAtom: ^atomic.I64
+}
+
+def PushPlane {
+	/// Constructs a new (stopped) `PushPlane` honoring `config` bounds and Fail-Closed defaults.
+	pub fun New(config: GatewayConfig) -> PushPlane {
+		let hub = smart_socket.SessionHub.New()
+		let monitor = smart_socket.MonitorPlugin[List[U8]].New()
+		let rooms = Mutex[RoomState].New(RoomState{ bySession: Map[I64, List[String]].New() })
+		let proto = smart_socket.LengthFieldProtocol(4, false, config.pushMaxFrameBytes)
+		let secret = config.secret
+		let maxRooms = config.pushMaxRoomsPerSession
+
+		let proc = smart_socket.MessageProcessor[List[U8]]{
+			process: (sess: smart_socket.Session, msg: List[U8]) => {
+				if !smart_socket.IsValidUtf8Bytes(msg.AsSlice()) {
+					SendReply(sess, "ERR invalid_utf8")
+					return
+				}
+				let text = String.FromBytes(msg.AsSlice()).Trim()
+				if text == "PING" {
+					SendReply(sess, "PONG")
+					return
+				}
+				if text.StartsWith("AUTH ") {
+					let token = text.Slice(5, text.Len()).Trim()
+					let opts = jwt.VerifyOptions{ allowedAlgs: [.HS256]; validateTime: true }
+					match jwt.Verify(token, secret, opts) {
+						.Ok(decoded) => {
+							let sub = decoded.claims.sub
+							if !IsValidSubject(sub) {
+								SendReply(sess, "ERR invalid_token")
+								return
+							}
+							sess.SetAttachment("sub", sub)
+							SendReply(sess, "OK auth:" + sub)
+						}
+						.Err(_) => SendReply(sess, "ERR invalid_token")
+					}
+					return
+				}
+				if text.StartsWith("SUB ") {
+					if sess.Attachment("sub") == .None {
+						SendReply(sess, "ERR unauthorized")
+						return
+					}
+					let room = text.Slice(4, text.Len()).Trim()
+					if !IsValidRoomName(room) {
+						SendReply(sess, "ERR invalid_room")
+						return
+					}
+					let sid = sess.Id()
+					let res = box RoomActionResult{ status: SUB_OK }
+					rooms.With((st) => {
+						let cur = (*st).bySession.GetOr(sid, List[String].New())
+						var already = false
+						var i: I64 = 0
+						for i < cur.Len() {
+							if cur[i] == room {
+								already = true
+								break
+							}
+							i += 1
+						}
+						if already {
+							res.status = SUB_OK
+							return
+						}
+						if cur.Len() >= maxRooms {
+							res.status = SUB_LIMIT
+							return
+						}
+						cur.Push(room)
+						(*st).bySession.Set(sid, cur)
+						res.status = SUB_OK
+					})
+					if res.status == SUB_LIMIT {
+						SendReply(sess, "ERR room_limit")
+						return
+					}
+					hub.Join(room, sess)
+					SendReply(sess, "OK sub:" + room)
+					return
+				}
+				if text.StartsWith("UNSUB ") {
+					if sess.Attachment("sub") == .None {
+						SendReply(sess, "ERR unauthorized")
+						return
+					}
+					let room = text.Slice(6, text.Len()).Trim()
+					if !IsValidRoomName(room) {
+						SendReply(sess, "ERR invalid_room")
+						return
+					}
+					let sid = sess.Id()
+					rooms.With((st) => {
+						match (*st).bySession.Get(sid) {
+							.Some(cur) => {
+								let kept = List[String].New()
+								var i: I64 = 0
+								for i < cur.Len() {
+									if cur[i] != room {
+										kept.Push(cur[i])
+									}
+									i += 1
+								}
+								if kept.Len() == 0 {
+									_ = (*st).bySession.Delete(sid)
+								} else {
+									(*st).bySession.Set(sid, kept)
+								}
+							}
+							.None => {}
+						}
+					})
+					hub.Leave(room, sess)
+					SendReply(sess, "OK unsub:" + room)
+					return
+				}
+				SendReply(sess, "ERR unknown_command")
+			}
+			onStateEvent: (sess: smart_socket.Session, ev: smart_socket.StateEvent) => {
+				match ev {
+					.ReadIdle => sess.Close(false)
+					.SessionClosed => {
+						let sid = sess.Id()
+						rooms.With((st) => {
+							_ = (*st).bySession.Delete(sid)
+						})
+						hub.RemoveSession(sid)
+					}
+					_ => {}
+				}
+			}
+		}
+
+		let idleScan: I64 = if config.pushReadIdleMs > 0 {
+			let q = config.pushReadIdleMs / 4
+			if q < 20 {
+				20
+			} else if q > 1000 {
+				1000
+			} else {
+				q
+			}
+		} else {
+			0
+		}
+		let readBufInit = if config.pushMaxFrameBytes < 4096 { config.pushMaxFrameBytes } else { 4096 }
+		let sockOpts = smart_socket.ServerOptions{
+			readBufferBytes: readBufInit
+			maxReadBufferBytes: config.pushMaxFrameBytes
+			writeQueueCap: 256
+			writeBatchMaxBytes: 65_536
+			maxSessions: config.pushMaxSessions
+			readIdleMs: config.pushReadIdleMs
+			writeIdleMs: 0
+			idleScanMs: idleScan
+			backpressure: .DropNewest
+			noDelay: true
+			tlsServer: .None
+		}
+		let srv = smart_socket.QuickServer[List[U8]].New(proto, proc).WithOptions(sockOpts).WithHub(hub).WithMonitor(monitor)
+		let initState = PushPlaneState{ server: srv; running: false; boundPort: 0u16 }
+		PushPlane{
+			config: config
+			hub: hub
+			monitor: monitor
+			rooms: rooms
+			state: Mutex[PushPlaneState].New(initState)
+			runningFlag: box atomic.Bool.New(false)
+			portAtom: box atomic.I64.New(0)
+		}
+	}
+
+	/// Binds `pushHost:pushPort` and starts the background accept and idle scanner loops.
+	pub fun Start(self) -> Unit ! String {
+		if self.config.pushPort < 0 { return .Ok(.()) }
+		if (*self.runningFlag).Load() { return .Ok(.()) }
+		let host = self.config.pushHost
+		let portU16 = self.config.pushPort as U16
+		let errMsg = box ""
+		self.state.With((st) => {
+			if (*st).running { return }
+			match (*st).server.Listen(host, portU16) {
+				.Ok(_) => {}
+				.Err(e) => {
+					*errMsg = e.ToString()
+					return
+				}
+			}
+			match (*st).server.Start() {
+				.Ok(_) => {
+					let actual = (*st).server.Port()
+					(*st).running = true
+					(*st).boundPort = actual
+					(*self.portAtom).Store(actual as I64)
+					(*self.runningFlag).Store(true)
+				}
+				.Err(e) => {
+					(*st).server.Shutdown()
+					*errMsg = e.ToString()
+				}
+			}
+		})
+		if *errMsg != "" { return .Err(*errMsg) }
+		.Ok(.())
+	}
+
+	/// Gracefully stops accepting new connections, closes active sessions, and clears room state.
+	pub fun Shutdown(self) {
+		let needShutdown = box false
+		self.state.With((st) => {
+			if (*st).running {
+				(*st).running = false
+				*needShutdown = true
+			}
+		})
+		if *needShutdown {
+			(*self.runningFlag).Store(false)
+			self.state.With((st) => {
+				(*st).server.Shutdown()
+				(*st).boundPort = 0u16
+			})
+			(*self.portAtom).Store(0)
+		}
+		self.rooms.With((st) => {
+			(*st).bySession = Map[I64, List[String]].New()
+		})
+	}
+
+	/// Returns the bound listening port (`0` when stopped or disabled).
+	pub fun Port(self) -> U16 {
+		(*self.portAtom).Load() as U16
+	}
+
+	/// Returns `true` while the TCP push server is actively listening.
+	pub fun IsRunning(self) -> Bool {
+		(*self.runningFlag).Load()
+	}
+
+	/// Encodes one broadcast JSON envelope into an immutable `SharedBytes` and fans out
+	/// zero-copy to every live session subscribed to `room`.
+	/// Returns `(delivered, roomSize, wireBytes)`.
+	pub fun BroadcastRoom(self, room: String, fromSub: String, payload: String) -> struct(I64, I64, I64) {
+		let json = "{\"type\":\"broadcast\",\"room\":\"" + EscapeJson(room) + "\",\"from\":\"" + EscapeJson(fromSub) + "\",\"payload\":\"" + EscapeJson(payload) + "\"}"
+		var wire = EncodePushFrame(json)
+		let wireBytes = wire.Len()
+		let shared = smart_socket.SharedBytes.FromOwned(var wire)
+		let roomSize = self.hub.GroupLen(room)
+		let delivered = self.hub.BroadcastShared(room, shared)
+		.(delivered, roomSize, wireBytes)
+	}
+
+	/// Returns the current subscriber count in `room`.
+	pub fun RoomLen(self, room: String) -> I64 {
+		self.hub.GroupLen(room)
+	}
+
+	/// Returns the number of active non-empty rooms.
+	pub fun TotalRooms(self) -> I64 {
+		self.hub.TotalGroups()
+	}
+
+	/// Returns a zero-allocation snapshot of atomic `smart-socket` counters.
+	pub fun Snapshot(self) -> smart_socket.MonitorSnapshot {
+		self.monitor.Snapshot()
+	}
+}
+
+/// Low-cardinality Prometheus gauges mirroring `smart-socket` atomic counters (zero PII labels).
+pub struct PushMetrics {
+	active: prometheus.Gauge
+	rooms: prometheus.Gauge
+	accepted: prometheus.Gauge
+	msgsIn: prometheus.Gauge
+	msgsOut: prometheus.Gauge
+	bytesIn: prometheus.Gauge
+	bytesOut: prometheus.Gauge
+	dropped: prometheus.Gauge
+	decodeErr: prometheus.Gauge
+}
+
+def PushMetrics {
+	/// Registers all 9 `gateway_push_*` gauges on `reg`.
+	pub fun Register(reg: prometheus.Registry) -> PushMetrics ! String {
+		let active = match reg.Gauge("push_active_sessions", "Active TCP push sessions.") {
+			.Ok(v) => v
+			.Err(e) => return .Err(e.ToString())
+		}
+		let rooms = match reg.Gauge("push_rooms", "Active non-empty push rooms.") {
+			.Ok(v) => v
+			.Err(e) => return .Err(e.ToString())
+		}
+		let accepted = match reg.Gauge("push_total_accepted", "Total accepted TCP push sessions.") {
+			.Ok(v) => v
+			.Err(e) => return .Err(e.ToString())
+		}
+		let msgsIn = match reg.Gauge("push_messages_in_total", "Total inbound TCP command frames.") {
+			.Ok(v) => v
+			.Err(e) => return .Err(e.ToString())
+		}
+		let msgsOut = match reg.Gauge("push_messages_out_total", "Total outbound TCP frames.") {
+			.Ok(v) => v
+			.Err(e) => return .Err(e.ToString())
+		}
+		let bytesIn = match reg.Gauge("push_bytes_in_total", "Total inbound TCP bytes.") {
+			.Ok(v) => v
+			.Err(e) => return .Err(e.ToString())
+		}
+		let bytesOut = match reg.Gauge("push_bytes_out_total", "Total outbound TCP bytes.") {
+			.Ok(v) => v
+			.Err(e) => return .Err(e.ToString())
+		}
+		let dropped = match reg.Gauge("push_dropped_writes_total", "Total dropped outbound push writes.") {
+			.Ok(v) => v
+			.Err(e) => return .Err(e.ToString())
+		}
+		let decodeErr = match reg.Gauge("push_decode_errors_total", "Total TCP frame decode errors.") {
+			.Ok(v) => v
+			.Err(e) => return .Err(e.ToString())
+		}
+		.Ok(PushMetrics{
+			active: active
+			rooms: rooms
+			accepted: accepted
+			msgsIn: msgsIn
+			msgsOut: msgsOut
+			bytesIn: bytesIn
+			bytesOut: bytesOut
+			dropped: dropped
+			decodeErr: decodeErr
+		})
+	}
+
+	/// Reads `push.Snapshot()` (17.9 ns · 0 B) and refreshes every Prometheus gauge.
+	pub fun Sync(self, push: PushPlane) {
+		let snap = push.Snapshot()
+		self.active.Set(snap.activeSessions as F64)
+		self.rooms.Set(push.TotalRooms() as F64)
+		self.accepted.Set(snap.totalAccepted as F64)
+		self.msgsIn.Set(snap.messagesIn as F64)
+		self.msgsOut.Set(snap.messagesOut as F64)
+		self.bytesIn.Set(snap.bytesIn as F64)
+		self.bytesOut.Set(snap.bytesOut as F64)
+		self.dropped.Set(snap.droppedWrites as F64)
+		self.decodeErr.Set(snap.decodeErrors as F64)
+	}
+}

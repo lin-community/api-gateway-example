@@ -1,0 +1,100 @@
+//! Benchmarks for dual-plane HTTP JWT echo and 16-client zero-copy push fan-out (Spec 64 §5.2).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import jwt
+import std.net
+import std.testing
+import std.time
+
+fun BenchReq(method: String, path: String) -> http.Request {
+	http.Request{
+		method: method
+		path: path
+		headers: [:]
+		body: ""
+	}
+}
+
+@Bench
+fun BenchGatewayHttpEchoJwt(b: ^testing.Bench) {
+	let cfg = DefaultConfig()
+	let gw = match NewGateway(cfg) {
+		.Ok(g) => g
+		.Err(_) => return
+	}
+	let now = jwt.NowUnixSec()
+	let tok = jwt.Sign(.HS256, jwt.Claims{
+		sub: "bench"
+		iat: now
+		exp: now + 3600
+		iss: cfg.serviceName
+	}, cfg.secret)
+	var req = BenchReq("POST", "/api/v1/echo")
+	req.headers.Set("Authorization", "Bearer " + tok)
+	req.body = "hello-dual-plane-gateway"
+	b.Iter(() => {
+		let resp = gw.router.Dispatch(req)
+		b.Keep(resp.status)
+	})
+}
+
+@Bench
+fun BenchGatewayBroadcastFanout16(b: ^testing.Bench) {
+	var cfg = DefaultConfig()
+	cfg.pushPort = 0
+	let gw = match NewGateway(cfg) {
+		.Ok(g) => g
+		.Err(_) => return
+	}
+	match gw.push.Start() {
+		.Ok(_) => {}
+		.Err(_) => return
+	}
+	defer gw.push.Shutdown()
+	let addr = match net.SocketAddr.Parse("127.0.0.1:" + gw.push.Port().ToString()) {
+		.Some(a) => a
+		.None => return
+	}
+	let now = jwt.NowUnixSec()
+	let tok = jwt.Sign(.HS256, jwt.Claims{
+		sub: "bench"
+		iat: now
+		exp: now + 3600
+		iss: cfg.serviceName
+	}, cfg.secret)
+	let authWire = EncodePushFrame("AUTH " + tok)
+	let subWire = EncodePushFrame("SUB bench")
+	let conns = List[net.TcpStream].WithCapacity(16)
+	var c: I64 = 0
+	for c < 16 {
+		match net.TcpStream.Connect(addr) {
+			.Ok(s) => {
+				var st = s
+				st.SetReadTimeout(time.Duration.FromMillis(500))
+				_ = st.Write(authWire.AsSlice())
+				_ = st.Write(subWire.AsSlice())
+				conns.Push(st)
+			}
+			.Err(_) => return
+		}
+		c += 1
+	}
+	let deadline = now + 2
+	for gw.push.RoomLen("bench") < 16 && jwt.NowUnixSec() < deadline {
+		time.SleepMillis(5)
+	}
+	var req = BenchReq("POST", "/api/v1/broadcast?room=bench")
+	req.headers.Set("Authorization", "Bearer " + tok)
+	req.body = "bench-fanout-payload-0123456789"
+	b.Iter(() => {
+		let resp = gw.router.Dispatch(req)
+		b.Keep(resp.status)
+	})
+	var ci: I64 = 0
+	for ci < conns.Len() {
+		var st = conns[ci]
+		st.Close()
+		ci += 1
+	}
+}

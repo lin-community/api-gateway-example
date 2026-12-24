@@ -1,10 +1,10 @@
 [package]
 name = "api-gateway-example"
-version = "0.2.0"
+version = "0.3.0"
 lin = ">=0.21.0"
 entry = "src"
-description = "Hardened pure-Lin API gateway example: router, JWT auth, smart gzip, Prometheus metrics, ULID request IDs, and dotenv config."
-description_zh = "加固版纯 Lin API 网关示例：router、JWT 鉴权、智能 gzip、Prometheus 指标、ULID 请求 ID 与 dotenv 配置。"
+description = "Dual-plane pure-Lin API gateway showcase: L7 HTTP control plane (router, JWT, smart gzip, Prometheus, ULID, dotenv) + L4 TCP realtime push plane (smart-socket 0.2.0 SharedBytes fan-out)."
+description_zh = "双平面纯 Lin API 网关标杆：L7 HTTP 控制平面（router、JWT、智能 gzip、Prometheus、ULID、dotenv）+ L4 TCP 实时推送平面（smart-socket 0.2.0 SharedBytes 零拷贝扇出）。"
 license = "Apache-2.0"
 
 [dependencies]
@@ -13,4 +13,5 @@ license = "Apache-2.0"
 "lin-community/jwt" = ">=0.4.0"
 "lin-community/prometheus" = ">=0.2.0"
 "lin-community/router" = ">=0.1.10"
+smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.0" }
 "lin-community/ulid" = ">=0.2.0"
