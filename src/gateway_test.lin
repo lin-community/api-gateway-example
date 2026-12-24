@@ -14,18 +14,29 @@ fun TestReq(method: String, path: String) -> http.Request {
 	}
 }
 
-fun BytesToString(bytes: List[U8]) -> String {
-	let sb = StringBuilder.New()
-	var i = 0
-	for i < bytes.Len() {
-		sb.AppendByte(bytes[i])
-		i += 1
+fun ExtractJsonToken(t: ^testing.Test, body: String) -> String {
+	let start = match body.IndexOf("\"token\":\"") {
+		.Some(idx) => idx
+		.None => {
+			t.Fail("token response missing token field")
+			return ""
+		}
 	}
-	sb.Build()
+	let tokStart = start + 9
+	let rest = body.Slice(tokStart, body.Len())
+	let relEnd = match rest.IndexOf("\"") {
+		.Some(idx) => idx
+		.None => {
+			t.Fail("token response unterminated")
+			return ""
+		}
+	}
+	body.Slice(tokStart, tokStart + relEnd)
 }
 
 @Test
-fun TestGatewayHealthAuthMetricsAndGzip(t: ^testing.Test) {
+fun TestGatewaySecurityDefaultsAndHardening(t: ^testing.Test) {
+	// Default config must disable unauthenticated demo token endpoint and wildcard CORS.
 	let gw = match NewGateway(DefaultConfig()) {
 		.Ok(g) => g
 		.Err(e) => {
@@ -33,66 +44,127 @@ fun TestGatewayHealthAuthMetricsAndGzip(t: ^testing.Test) {
 			return
 		}
 	}
-
 	let health = gw.router.Dispatch(TestReq("GET", "/health"))
 	t.Equal(health.status, 200)
+	t.Equal(health.headers.GetOr("X-Content-Type-Options", ""), "nosniff")
 	t.Assert(health.body.Contains("\"status\":\"ok\""), "health body must report ok")
 
-	// Unauthenticated echo is rejected and counted as an error.
-	let denied = gw.router.Dispatch(TestReq("POST", "/api/v1/echo"))
-	t.Equal(denied.status, 401)
-	t.Assert(gw.errors.GetWith(["method": "POST", "path": "/api/v1/echo"]) >= 1.0, "401 must increment error counter")
+	let ready = gw.router.Dispatch(TestReq("GET", "/readyz"))
+	t.Equal(ready.status, 200)
+	t.Assert(ready.body.Contains("\"status\":\"ready\""), "readyz body must report ready")
 
-	// Obtain a token and call the authenticated route with gzip negotiation.
+	let tokDisabled = gw.router.Dispatch(TestReq("GET", "/api/v1/token?sub=admin"))
+	t.Equal(tokDisabled.status, 403)
+	t.Equal(health.headers.GetOr("Access-Control-Allow-Origin", ""), "")
+
+	// Oversized request body returns 413.
+	var bigCfg = DefaultConfig()
+	bigCfg.maxBodyBytes = 16
+	let smallGw = match NewGateway(bigCfg) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail("NewGateway failed: " + e)
+			return
+		}
+	}
+	var tooBig = TestReq("POST", "/api/v1/echo")
+	tooBig.body = "0123456789abcdefX"
+	t.Equal(smallGw.router.Dispatch(tooBig).status, 413)
+
+	// Invalid bearer token returns sanitized error without leaking internals.
+	var badAuth = TestReq("POST", "/api/v1/echo")
+	badAuth.headers.Set("Authorization", "Bearer not-a-jwt")
+	let badResp = gw.router.Dispatch(badAuth)
+	t.Equal(badResp.status, 401)
+	t.Assert(badResp.body.Contains("invalid or expired token"), "401 must be sanitized")
+
+	// Control chars are escaped in EscapeJson; clean strings fast-path identically.
+	t.Equal(EscapeJson("plain-ok"), "plain-ok")
+	t.Equal(EscapeJson("a\"b\\c\n\x01"), "a\\\"b\\\\c\\n\\u0001")
+
+	// Forged X-Request-Id with CRLF/spaces is replaced with a fresh ULID.
+	var forgedReq = TestReq("GET", "/health")
+	forgedReq.headers.Set("X-Request-Id", "bad id\r\nX-Evil: 1")
+	let forgedResp = gw.router.Dispatch(forgedReq)
+	let outId = forgedResp.headers.GetOr("X-Request-Id", "")
+	t.Assert(outId.Len() > 0 && !outId.Contains("\n") && !outId.Contains(" "), "request id must be sanitized")
+
+	// Bounded Prometheus cardinality collapses dynamic :id paths.
+	_ = gw.router.Dispatch(TestReq("GET", "/api/v1/items/user-1"))
+	_ = gw.router.Dispatch(TestReq("GET", "/api/v1/items/user-2"))
+	let metrics = gw.router.Dispatch(TestReq("GET", "/metrics"))
+	t.Equal(metrics.status, 200)
+	t.Assert(metrics.body.Contains("gateway_http_requests_total"), "metrics must expose request counter")
+	t.Assert(metrics.body.Contains("/api/v1/items/:id"), "metrics must collapse dynamic item IDs")
+	t.Assert(!metrics.body.Contains("user-1"), "metrics must not leak high-cardinality IDs")
+}
+
+@Test
+fun TestGatewayDemoTokenEchoAndSmartGzip(t: ^testing.Test) {
+	var cfg = DefaultConfig()
+	cfg.enableDemoToken = true
+	let gw = match NewGateway(cfg) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail("NewGateway failed: " + e)
+			return
+		}
+	}
+
 	let tokResp = gw.router.Dispatch(TestReq("GET", "/api/v1/token?sub=alice"))
 	t.Equal(tokResp.status, 200)
-	let tokBody = tokResp.body
-	let start = tokBody.IndexOf("\"token\":\"")
-	if start < 0 {
-		t.Fail("token response missing token field")
-		return
-	}
-	let tokStart = start + 9
-	let rest = tokBody.Slice(tokStart, tokBody.Len())
-	let relEnd = rest.IndexOf("\"")
-	if relEnd < 0 {
-		t.Fail("token response unterminated")
-		return
-	}
-	let tokEnd = tokStart + relEnd
-	let token = tokBody.Slice(tokStart, tokEnd)
+	t.Equal(tokResp.headers.GetOr("Cache-Control", ""), "no-store")
+	let token = ExtractJsonToken(t, tokResp.body)
+	if token == "" { return }
 
-	var echoReq = http.Request{
-		method: "POST"
-		path: "/api/v1/echo"
-		headers: [:]
-		body: "hello"
+	// Tiny response (< 256 B) skips gzip even when requested.
+	var tinyReq = TestReq("POST", "/api/v1/echo")
+	tinyReq.headers.Set("Authorization", "Bearer " + token)
+	tinyReq.headers.Set("Accept-Encoding", "gzip")
+	tinyReq.body = "hi"
+	let tinyResp = gw.router.Dispatch(tinyReq)
+	t.Equal(tinyResp.status, 200)
+	t.Equal(tinyResp.headers.GetOr("Content-Encoding", ""), "")
+
+	// Large compressible response (>= 256 B) compresses cleanly with gzip.
+	let sb = StringBuilder.New()
+	var k = 0
+	for k < 20 {
+		sb.Append("hello-lin-api-gateway-")
+		k += 1
 	}
+	let bigPayload = sb.Build()
+
+	var qZeroReq = TestReq("POST", "/api/v1/echo")
+	qZeroReq.headers.Set("Authorization", "Bearer " + token)
+	qZeroReq.headers.Set("Accept-Encoding", "gzip;q=0, identity")
+	qZeroReq.body = bigPayload
+	let qZeroResp = gw.router.Dispatch(qZeroReq)
+	t.Equal(qZeroResp.status, 200)
+	t.Equal(qZeroResp.headers.GetOr("Content-Encoding", ""), "")
+
+	var echoReq = TestReq("POST", "/api/v1/echo")
 	echoReq.headers.Set("Authorization", "Bearer " + token)
-	echoReq.headers.Set("Accept-Encoding", "gzip")
+	echoReq.headers.Set("Accept-Encoding", "br, gzip")
+	echoReq.body = bigPayload
 	let echoed = gw.router.Dispatch(echoReq)
 	t.Equal(echoed.status, 200)
 	t.Equal(echoed.headers.GetOr("Content-Encoding", ""), "gzip")
-	let raw: List[U8] = []
-	var i = 0
-	for i < echoed.body.Len() {
-		raw.Push(echoed.body.ByteAt(i))
-		i += 1
+	var rawGzip = List[U8].New()
+	let bodyBytes = echoed.body.Bytes()
+	var bi = 0
+	for bi < bodyBytes.Len() {
+		rawGzip.Push(bodyBytes[bi])
+		bi += 1
 	}
-	let decoded = match gzip.GzipDecompress(raw) {
+	let decodedText = match gzip.GzipDecompressString(rawGzip) {
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("gzip decompress failed: " + e)
 			return
 		}
 	}
-	t.Assert(decoded.Len() > 0, "gzip response must decompress")
-	let decodedText = BytesToString(decoded)
 	t.Assert(decodedText.Contains("\"sub\":\"alice\""), "decoded body must include verified subject")
-	t.Assert(decodedText.Contains("\"body\":\"hello\""), "decoded body must echo request payload")
-	t.Assert(echoed.headers.GetOr("X-Request-Id", "").Len() > 0, "response must carry request id")
-
-	let metrics = gw.router.Dispatch(TestReq("GET", "/metrics"))
-	t.Equal(metrics.status, 200)
-	t.Assert(metrics.body.Contains("gateway_http_requests_total"), "metrics must expose request counter")
+	t.Assert(decodedText.Contains(bigPayload), "decoded body must echo full payload")
+	t.Assert(echoed.body.Len() < decodedText.Len(), "gzip response must shrink payload")
 }

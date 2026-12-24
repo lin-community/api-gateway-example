@@ -1,9 +1,9 @@
-//! Pure-Lin API gateway example.
+//! Hardened pure-Lin API gateway example (Lin 0.21.0).
 //!
 //! Demonstrates a production-style `std.http` service built from community packages:
-//! routing + middlewares (`router`), HS256 Bearer authentication (`jwt`), gzip response
-//! negotiation (`gzip`), Prometheus exposition (`prometheus`), ULID request IDs (`ulid`),
-//! and `.env` configuration (`dotenv`).
+//! routing + middlewares (`router`), HS256 Bearer authentication (`jwt`), smart gzip
+//! negotiation (`gzip`), low-cardinality Prometheus metrics (`prometheus`), ULID
+//! request IDs (`ulid`), and `.env` configuration (`dotenv`).
 
 import dotenv
 import gzip
@@ -11,39 +11,66 @@ import jwt
 import prometheus
 import router
 import std.http
-import std.os
 import std.strings
 import ulid
 
+const DEFAULT_MAX_BODY_BYTES: I64 = 1_048_576
+const DEFAULT_MIN_GZIP_BYTES: I64 = 256
+const MAX_REQUEST_ID_LEN: I64 = 64
+const MAX_SUBJECT_LEN: I64 = 128
+
 pub struct GatewayConfig {
-	pub port: I64
-	pub secret: String
-	pub serviceName: String
+	pub host: String = "127.0.0.1"
+	pub port: I64 = 8080
+	pub secret: String = "change-me-in-production"
+	pub serviceName: String = "lin-api-gateway"
+	pub allowedOrigin: String = ""
+	pub maxBodyBytes: I64 = DEFAULT_MAX_BODY_BYTES
+	pub minGzipBytes: I64 = DEFAULT_MIN_GZIP_BYTES
+	pub enableDemoToken: Bool = false
 }
 
 pub fun DefaultConfig() -> GatewayConfig {
-	GatewayConfig{
-		port: 8080
-		secret: "change-me-in-production"
-		serviceName: "lin-api-gateway"
-	}
+	GatewayConfig{}
 }
 
-/// Loads `APP_PORT`, `APP_SECRET`, and `APP_NAME` from `.env` (falling back to defaults).
+fun ParseBoolOr(env: Map[String, String], key: String, fallback: Bool) -> Bool {
+	let raw = dotenv.GetOr(env, key, "").Trim().ToAsciiLower()
+	if raw == "1" || raw == "true" || raw == "yes" || raw == "on" { return true }
+	if raw == "0" || raw == "false" || raw == "no" || raw == "off" { return false }
+	fallback
+}
+
+/// Loads gateway configuration from `.env` (falling back to safe defaults).
 pub fun LoadConfig(envPath: String) -> GatewayConfig {
 	let env = match dotenv.LoadFile(envPath) {
 		.Ok(v) => v
 		.Err(_) => dotenv.Parse("")
 	}
 	let defaults = DefaultConfig()
-	let port = match I64.Parse(dotenv.GetOr(env, "APP_PORT", I64ToString(defaults.port))) {
+	let port = match I64.Parse(dotenv.GetOr(env, "APP_PORT", defaults.port.ToString())) {
 		.Some(v) => if v > 0 && v <= 65535 { v } else { defaults.port }
 		.None => defaults.port
 	}
+	let maxBody = match I64.Parse(dotenv.GetOr(env, "MAX_BODY_BYTES", defaults.maxBodyBytes.ToString())) {
+		.Some(v) => if v > 0 && v <= 67_108_864 { v } else { defaults.maxBodyBytes }
+		.None => defaults.maxBodyBytes
+	}
+	let minGzip = match I64.Parse(dotenv.GetOr(env, "MIN_GZIP_BYTES", defaults.minGzipBytes.ToString())) {
+		.Some(v) => if v >= 0 && v <= 1_048_576 { v } else { defaults.minGzipBytes }
+		.None => defaults.minGzipBytes
+	}
+	let hostRaw = dotenv.GetOr(env, "APP_HOST", defaults.host).Trim()
+	let host = if hostRaw == "" { defaults.host } else { hostRaw }
 	GatewayConfig{
+		host: host
 		port: port
 		secret: dotenv.GetOr(env, "APP_SECRET", defaults.secret)
 		serviceName: dotenv.GetOr(env, "APP_NAME", defaults.serviceName)
+		allowedOrigin: dotenv.GetOr(env, "CORS_ALLOW_ORIGIN", defaults.allowedOrigin).Trim()
+		maxBodyBytes: maxBody
+		minGzipBytes: minGzip
+		enableDemoToken: ParseBoolOr(env, "ENABLE_DEMO_TOKEN", defaults.enableDemoToken)
 	}
 }
 
@@ -55,57 +82,128 @@ pub struct Gateway {
 	pub errors: prometheus.Counter
 }
 
+/// Normalizes metric route labels to prevent unbounded cardinality from dynamic IDs.
+fun MetricRouteLabel(path: String) -> String {
+	if path == "/health" || path == "/readyz" || path == "/metrics" || path == "/api/v1/echo" || path == "/api/v1/token" {
+		return path
+	}
+	if path.StartsWith("/api/v1/items/") { return "/api/v1/items/:id" }
+	"other"
+}
+
+fun IsValidRequestId(s: String) -> Bool {
+	let n = s.Len()
+	if n == 0 || n > MAX_REQUEST_ID_LEN { return false }
+	var i = 0
+	for i < n {
+		let c = s.ByteAt(i)
+		let ok = c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c >= b'0' && c <= b'9' || c == b'-' || c == b'_'
+		if !ok { return false }
+		i += 1
+	}
+	true
+}
+
+fun IsValidSubject(s: String) -> Bool {
+	let n = s.Len()
+	if n == 0 || n > MAX_SUBJECT_LEN { return false }
+	var i = 0
+	for i < n {
+		let c = s.ByteAt(i)
+		if c < 0x20u8 || c == 0x7fu8 { return false }
+		i += 1
+	}
+	true
+}
+
+fun JsonError(status: I64, reason: String, msg: String) -> http.Response {
+	var resp = http.Response.New(status, reason, "{\"error\":\"" + EscapeJson(msg) + "\"}")
+	resp.headers.Set("Content-Type", "application/json")
+	resp.headers.Set("X-Content-Type-Options", "nosniff")
+	resp
+}
+
 fun NewGateway(config: GatewayConfig) -> Gateway ! String {
 	let reg = try prometheus.Registry.WithOptions("gateway", ["service": config.serviceName])
 	let requests = try reg.Counter("http_requests_total", "Total HTTP requests handled.")
 	let errors = try reg.Counter("http_errors_total", "Total HTTP responses with status >= 400.")
 	var r = router.Router.New()
 	r.Use(router.RecoverMiddleware())
-	r.Use(router.CorsMiddleware("*"))
+	if config.allowedOrigin != "" {
+		r.Use(router.CorsMiddleware(config.allowedOrigin))
+	}
 	r.Use((ctx: router.Context, next: router.Handler) => {
 		let resp = next(ctx)
-		_ = requests.IncWith(["method": ctx.Method(), "path": ctx.path, "status": I64ToString(resp.status)])
+		let routeLabel = MetricRouteLabel(ctx.path)
+		_ = requests.IncWith(["method": ctx.Method(), "path": routeLabel, "status": resp.status.ToString()])
 		if resp.status >= 400 {
-			_ = errors.IncWith(["method": ctx.Method(), "path": ctx.path])
+			_ = errors.IncWith(["method": ctx.Method(), "path": routeLabel])
 		}
 		resp
 	})
 	r.Use((ctx: router.Context, next: router.Handler) => {
-		let resp = next(ctx)
-		resp.headers.Set("X-Request-Id", ulid.New().ToString())
+		let incoming = ctx.Header("X-Request-Id").Trim()
+		let reqId = if IsValidRequestId(incoming) { incoming } else { ulid.New().ToString() }
+		var resp = next(ctx)
+		resp.headers.Set("X-Request-Id", reqId)
+		resp.headers.Set("X-Content-Type-Options", "nosniff")
 		resp
 	})
 
-	r.Get("/health", (ctx: router.Context) => http.Response.Json("{\"status\":\"ok\",\"service\":\"" + config.serviceName + "\"}"))
+	let serviceJson = EscapeJson(config.serviceName)
+	r.Get("/health", (ctx: router.Context) => {
+		_ = ctx
+		http.Response.Json("{\"status\":\"ok\",\"service\":\"" + serviceJson + "\"}")
+	})
+	r.Get("/readyz", (ctx: router.Context) => {
+		_ = ctx
+		http.Response.Json("{\"status\":\"ready\",\"service\":\"" + serviceJson + "\"}")
+	})
 	r.Get("/metrics", (ctx: router.Context) => reg.HandleMetrics(ctx.req))
 	r.Get("/api/v1/items/:id", (ctx: router.Context) => {
-		let resp = http.Response.Json("{\"id\":\"" + ctx.Param("id") + "\",\"q\":\"" + ctx.QueryParam("q") + "\"}")
-		CompressIfAccepted(ctx.req, resp)
+		let id = EscapeJson(ctx.Param("id"))
+		let q = EscapeJson(ctx.QueryParam("q"))
+		let resp = http.Response.Json("{\"id\":\"" + id + "\",\"q\":\"" + q + "\"}")
+		CompressIfAcceptedWith(ctx.req, resp, config.minGzipBytes)
 	})
 	r.Post("/api/v1/echo", (ctx: router.Context) => {
+		if ctx.req.body.Len() > config.maxBodyBytes {
+			return JsonError(413, "Payload Too Large", "request body exceeds limit")
+		}
 		let auth = ctx.Header("Authorization")
 		let token = match jwt.ExtractBearer(auth) {
 			.Ok(t) => t
-			.Err(_) => return http.Response.New(401, "Unauthorized", "{\"error\":\"missing bearer token\"}")
+			.Err(_) => return JsonError(401, "Unauthorized", "missing bearer token")
 		}
 		let opts = jwt.VerifyOptions{ allowedAlgs: [.HS256]; validateTime: true }
 		let decoded = match jwt.Verify(token, config.secret, opts) {
 			.Ok(d) => d
-			.Err(e) => return http.Response.New(401, "Unauthorized", "{\"error\":\"" + e + "\"}")
+			.Err(_) => return JsonError(401, "Unauthorized", "invalid or expired token")
 		}
-		let resp = http.Response.Json("{\"sub\":\"" + decoded.claims.sub + "\",\"body\":\"" + EscapeJson(ctx.req.body) + "\"}")
-		CompressIfAccepted(ctx.req, resp)
+		let sub = EscapeJson(decoded.claims.sub)
+		let body = EscapeJson(ctx.req.body)
+		let resp = http.Response.Json("{\"sub\":\"" + sub + "\",\"body\":\"" + body + "\"}")
+		CompressIfAcceptedWith(ctx.req, resp, config.minGzipBytes)
 	})
 	r.Get("/api/v1/token", (ctx: router.Context) => {
+		if !config.enableDemoToken {
+			return JsonError(403, "Forbidden", "demo token endpoint is disabled")
+		}
+		let sub = ctx.QueryParamOr("sub", "demo").Trim()
+		if !IsValidSubject(sub) {
+			return JsonError(400, "Bad Request", "invalid subject")
+		}
 		let now = jwt.NowUnixSec()
 		let claims = jwt.Claims{
-			sub: ctx.QueryParamOr("sub", "demo")
+			sub: sub
 			iat: now
 			exp: now + 3600
 			iss: config.serviceName
 		}
 		let token = jwt.Sign(.HS256, claims, config.secret)
-		http.Response.Json("{\"token\":\"" + token + "\"}")
+		var resp = http.Response.Json("{\"token\":\"" + EscapeJson(token) + "\"}")
+		resp.headers.Set("Cache-Control", "no-store")
+		resp
 	})
 	.Ok(Gateway{
 		router: r
@@ -116,10 +214,28 @@ fun NewGateway(config: GatewayConfig) -> Gateway ! String {
 	})
 }
 
+/// Escapes JSON strings (including all ASCII control chars `< 0x20`).
+/// Fast-paths cleanly with zero allocations when no byte requires escaping.
 pub fun EscapeJson(s: String) -> String {
+	let n = s.Len()
+	var needsEscape = false
+	var scan = 0
+	for scan < n {
+		let c = s.ByteAt(scan)
+		if c == b'"' || c == b'\\' || c < 0x20u8 {
+			needsEscape = true
+			break
+		}
+		scan += 1
+	}
+	if !needsEscape { return s }
+	let hex = "0123456789abcdef"
 	let sb = StringBuilder.New()
-	var i = 0
-	for i < s.Len() {
+	if scan > 0 {
+		sb.Append(s.Slice(0, scan))
+	}
+	var i = scan
+	for i < n {
 		let c = s.ByteAt(i)
 		if c == b'"' {
 			sb.Append("\\\"")
@@ -131,6 +247,15 @@ pub fun EscapeJson(s: String) -> String {
 			sb.Append("\\r")
 		} else if c == b'\t' {
 			sb.Append("\\t")
+		} else if c == 0x08u8 {
+			sb.Append("\\b")
+		} else if c == 0x0cu8 {
+			sb.Append("\\f")
+		} else if c < 0x20u8 {
+			let b = c as I64
+			sb.Append("\\u00")
+			sb.AppendByte(hex.ByteAt(b >> 4 & 0x0f))
+			sb.AppendByte(hex.ByteAt(b & 0x0f))
 		} else {
 			sb.AppendByte(c)
 		}
@@ -139,56 +264,62 @@ pub fun EscapeJson(s: String) -> String {
 	sb.Build()
 }
 
-pub fun CompressIfAccepted(req: http.Request, resp: http.Response) -> http.Response {
-	var accept = req.headers.GetOr("Accept-Encoding", "")
-	if accept == "" {
-		let lower = req.headers.GetOr("accept-encoding", "")
-		if lower == "" { return resp }
-		accept = lower
-	}
-	if !ContainsFold(accept, "gzip") { return resp }
-	let compressed = gzip.GzipCompress(StringToBytes(resp.body))
-	resp.headers.Set("Content-Encoding", "gzip")
-	resp.headers.Set("Vary", "Accept-Encoding")
-	var out = resp
-	out.body = BytesToString(compressed)
-	out
-}
-
-fun ContainsFold(haystack: String, needle: String) -> Bool {
-	let h = haystack.ToLower()
-	let n = needle.ToLower()
-	if n.Len() == 0 { return true }
-	var i = 0
-	for i <= h.Len() - n.Len() {
-		if h.Slice(i, i + n.Len()) == n { return true }
-		i += 1
+/// Returns true iff `Accept-Encoding` permits `gzip` (rejecting explicit `q=0`).
+fun AcceptsGzip(header: String) -> Bool {
+	let lower = header.ToAsciiLower()
+	if lower == "" { return false }
+	let parts = lower.Split(",")
+	for raw in parts {
+		let item = raw.Trim()
+		let semi = match item.IndexOf(";") {
+			.Some(idx) => idx
+			.None => -1
+		}
+		let name = (if semi >= 0 { item.Slice(0, semi) } else { item }).Trim()
+		if name == "gzip" {
+			if semi < 0 { return true }
+			let params = item.Slice(semi + 1, item.Len()).Trim()
+			if params.StartsWith("q=") {
+				let qStr = params.Slice(2, params.Len()).Trim()
+				if qStr == "0" || qStr == "0.0" || qStr == "0.00" || qStr == "0.000" {
+					return false
+				}
+			}
+			return true
+		}
 	}
 	false
 }
 
-fun StringToBytes(s: String) -> List[U8] {
-	let out: List[U8] = []
-	var i = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
-	}
-	out
+/// Compresses `resp.body` with gzip when accepted and at least `DEFAULT_MIN_GZIP_BYTES`.
+pub fun CompressIfAccepted(req: http.Request, resp: http.Response) -> http.Response {
+	CompressIfAcceptedWith(req, resp, DEFAULT_MIN_GZIP_BYTES)
 }
 
-fun BytesToString(bytes: List[U8]) -> String {
-	let sb = StringBuilder.New()
-	var i = 0
-	for i < bytes.Len() {
-		sb.AppendByte(bytes[i])
-		i += 1
+/// Compresses `resp.body` with gzip when accepted, not yet encoded, and `>= minBytes`.
+pub fun CompressIfAcceptedWith(req: http.Request, resp: http.Response, minBytes: I64) -> http.Response {
+	if resp.body.Len() < minBytes { return resp }
+	if resp.headers.GetOr("Content-Encoding", "") != "" { return resp }
+	var accept = req.headers.GetOr("Accept-Encoding", "")
+	if accept == "" {
+		accept = req.headers.GetOr("accept-encoding", "")
 	}
-	sb.Build()
+	if !AcceptsGzip(accept) { return resp }
+	let compressed = gzip.GzipCompressString(resp.body)
+	// Skip compression if gzip overhead makes the payload larger.
+	if compressed.Len() >= resp.body.Len() { return resp }
+	var out = resp
+	out.headers.Set("Content-Encoding", "gzip")
+	out.headers.Set("Vary", "Accept-Encoding")
+	out.body = String.FromBytes(compressed.AsSlice())
+	out
 }
 
 pub fun Main() -> I64 {
 	let cfg = LoadConfig(".env")
+	if cfg.secret == "change-me-in-production" {
+		Println("warning: APP_SECRET is using the default placeholder; set APP_SECRET in production")
+	}
 	let gw = match NewGateway(cfg) {
 		.Ok(g) => g
 		.Err(e) => {
@@ -196,11 +327,11 @@ pub fun Main() -> I64 {
 			return 1
 		}
 	}
-	Println("Lin API gateway listening on http://127.0.0.1:" + I64ToString(cfg.port))
-	match gw.router.Serve("127.0.0.1", cfg.port) {
+	Println("Lin API gateway listening on http://" + cfg.host + ":" + cfg.port.ToString())
+	match gw.router.Serve(cfg.host, cfg.port) {
 		.Ok(_) => 0
 		.Err(e) => {
-			Println("serve error: " + e)
+			Println("serve error: " + e.message)
 			1
 		}
 	}

@@ -2,64 +2,100 @@
 version = 1
 
 [[package]]
+name = "bytes"
+git = "https://github.com/lin-community/bytes.git"
+requested = "version:^0.3.1"
+rev = "9c6b24914fc0c3520b07215a9b9ac2ec4ced075b"
+pkg = "lin-community/bytes"
+version = "0.3.3"
+registry = "https://linlang-dev.github.io/packages"
+
+[[package]]
+name = "crypto"
+git = "https://github.com/lin-community/crypto.git"
+requested = "version:>=0.1.7"
+rev = "85d7ba96eff411ea767dd1dcc6301889638f0abc"
+pkg = "lin-community/crypto"
+version = "0.1.7"
+registry = "https://linlang-dev.github.io/packages"
+
+[[package]]
 name = "dotenv"
 git = "https://github.com/lin-community/dotenv.git"
-requested = "version:^0.1.2"
-rev = "55e2ebc201a7d3400b9c5995beffb7d05eb82e18"
+requested = "version:>=0.1.3"
+rev = "dc4c1ff6fe2f8d51fab9f83f1bf407470f5b741f"
 pkg = "lin-community/dotenv"
-version = "0.1.2"
+version = "0.1.3"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
-requested = "version:^0.2.0"
-rev = "bab389f004bcdfadb69fbe1f3944eba8afbfdcfa"
+requested = "version:>=0.2.4"
+rev = "32820f2bce6079997004ba9e3e84309d5e91a8bd"
 pkg = "lin-community/gzip"
-version = "0.2.0"
+version = "0.2.5"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "hmac"
 git = "https://github.com/lin-community/hmac.git"
-requested = "version:0.1.2"
-rev = "7fc6b5a63789620cd5bf8a661f2f915e8f4c0fcf"
+requested = "version:^0.1.4"
+rev = "6a5f5dee2c9bc68e920e49bd9e9d466cb9b693f5"
 pkg = "lin-community/hmac"
-version = "0.1.2"
+version = "0.1.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "jwt"
 git = "https://github.com/lin-community/jwt.git"
-requested = "version:^0.1.4"
-rev = "27db1eb6b1300681c276b16eda31376cd6c42abb"
+requested = "version:>=0.3.0"
+rev = "fb35e3dea9347718b4f73a9766f70ae89a76ce65"
 pkg = "lin-community/jwt"
+version = "0.3.0"
+registry = "https://linlang-dev.github.io/packages"
+
+[[package]]
+name = "pqc"
+git = "https://github.com/lin-community/pqc.git"
+requested = "version:^0.1.1"
+rev = "7f17a8d45a7bdca170dec7bc662e6740e4fa8c2a"
+pkg = "lin-community/pqc"
 version = "0.1.4"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "prometheus"
 git = "https://github.com/lin-community/prometheus.git"
-requested = "version:^0.1.3"
-rev = "321e7bedb2160a25c829b472ed963032d65cbdbb"
+requested = "version:>=0.1.6"
+rev = "c93c7bb510e33fa1c9391be98372dad2931f85fc"
 pkg = "lin-community/prometheus"
-version = "0.1.3"
+version = "0.1.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "router"
 git = "https://github.com/lin-community/router.git"
-requested = "version:^0.1.4"
-rev = "fcfeb0a27e09234e6e1a82ac5e9374b12e013dce"
+requested = "version:>=0.1.9"
+rev = "00782c60f4fe46ceafc962fa840ec861414af1b1"
 pkg = "lin-community/router"
-version = "0.1.4"
+version = "0.1.9"
+registry = "https://linlang-dev.github.io/packages"
+
+[[package]]
+name = "tls"
+git = "https://github.com/lin-community/tls.git"
+requested = "version:>=0.2.0"
+rev = "52364a9fb460fa4d4cccfc0e4eb20b18659e9c3d"
+pkg = "lin-community/tls"
+version = "0.3.1"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "ulid"
 git = "https://github.com/lin-community/ulid.git"
-requested = "version:^0.1.4"
-rev = "4a79fc451cece99d01939f4bdaad8f8aab2d8d93"
+requested = "version:>=0.1.5"
+rev = "3c8af9bed94ab201725c881d557c28b27057b80e"
 pkg = "lin-community/ulid"
-version = "0.1.4"
+version = "0.1.9"
 registry = "https://linlang-dev.github.io/packages"
