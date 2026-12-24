@@ -12,12 +12,21 @@ import prometheus
 import router
 import std.http
 import std.strings
+import std.time
 import ulid
 
 const DEFAULT_MAX_BODY_BYTES: I64 = 1_048_576
 const DEFAULT_MIN_GZIP_BYTES: I64 = 256
 const MAX_REQUEST_ID_LEN: I64 = 64
 const MAX_SUBJECT_LEN: I64 = 128
+
+// Preformatted static JSON error bodies (zero escaping/allocation on hot error paths).
+const ERR_BODY_TOO_LARGE: String = "{\"error\":\"request body exceeds limit\"}"
+const ERR_MISSING_BEARER: String = "{\"error\":\"missing bearer token\"}"
+const ERR_INVALID_TOKEN: String = "{\"error\":\"invalid or expired token\"}"
+const ERR_DEMO_DISABLED: String = "{\"error\":\"demo token endpoint is disabled\"}"
+const ERR_INVALID_SUBJECT: String = "{\"error\":\"invalid subject\"}"
+const ERR_RATE_LIMITED: String = "{\"error\":\"rate limit exceeded\"}"
 
 pub struct GatewayConfig {
 	pub host: String = "127.0.0.1"
@@ -28,6 +37,8 @@ pub struct GatewayConfig {
 	pub maxBodyBytes: I64 = DEFAULT_MAX_BODY_BYTES
 	pub minGzipBytes: I64 = DEFAULT_MIN_GZIP_BYTES
 	pub enableDemoToken: Bool = false
+	pub rateLimitBurst: I64 = 0
+	pub rateLimitPerSec: I64 = 0
 }
 
 pub fun DefaultConfig() -> GatewayConfig {
@@ -60,6 +71,14 @@ pub fun LoadConfig(envPath: String) -> GatewayConfig {
 		.Some(v) => if v >= 0 && v <= 1_048_576 { v } else { defaults.minGzipBytes }
 		.None => defaults.minGzipBytes
 	}
+	let rateBurst = match I64.Parse(dotenv.GetOr(env, "RATE_LIMIT_BURST", defaults.rateLimitBurst.ToString())) {
+		.Some(v) => if v >= 0 && v <= 1_000_000 { v } else { defaults.rateLimitBurst }
+		.None => defaults.rateLimitBurst
+	}
+	let ratePerSec = match I64.Parse(dotenv.GetOr(env, "RATE_LIMIT_PER_SEC", defaults.rateLimitPerSec.ToString())) {
+		.Some(v) => if v >= 0 && v <= 1_000_000 { v } else { defaults.rateLimitPerSec }
+		.None => defaults.rateLimitPerSec
+	}
 	let hostRaw = dotenv.GetOr(env, "APP_HOST", defaults.host).Trim()
 	let host = if hostRaw == "" { defaults.host } else { hostRaw }
 	GatewayConfig{
@@ -71,6 +90,73 @@ pub fun LoadConfig(envPath: String) -> GatewayConfig {
 		maxBodyBytes: maxBody
 		minGzipBytes: minGzip
 		enableDemoToken: ParseBoolOr(env, "ENABLE_DEMO_TOKEN", defaults.enableDemoToken)
+		rateLimitBurst: rateBurst
+		rateLimitPerSec: ratePerSec
+	}
+}
+
+struct BoolSlot {
+	val: Bool
+}
+
+struct TokenBucketState {
+	tokens: I64
+	lastNanos: I64
+}
+
+/// Lightweight, thread-safe integer token-bucket rate limiter (no floats, no heap churn).
+pub struct TokenBucket {
+	capacity: I64
+	intervalNanos: I64
+	mu: Mutex[TokenBucketState]
+}
+
+def TokenBucket {
+	/// Creates a full token bucket refilling at `refillPerSec` tokens per second.
+	pub fun New(capacity: I64, refillPerSec: I64) -> TokenBucket {
+		TokenBucket.NewAt(capacity, refillPerSec, time.NowNanos())
+	}
+
+	/// Creates a full token bucket anchored at explicit monotonic timestamp `nowNanos`.
+	pub fun NewAt(capacity: I64, refillPerSec: I64, nowNanos: I64) -> TokenBucket {
+		let cap = if capacity < 1 { 1 } else { capacity }
+		let rate = if refillPerSec < 1 { 1 } else { refillPerSec }
+		let interval = 1_000_000_000 / rate
+		TokenBucket{
+			capacity: cap
+			intervalNanos: if interval < 1 { 1 } else { interval }
+			mu: Mutex[TokenBucketState].New(TokenBucketState{ tokens: cap; lastNanos: nowNanos })
+		}
+	}
+
+	/// Consumes one token using the current monotonic clock; returns `false` when depleted.
+	pub fun Allow(self) -> Bool {
+		self.AllowAt(time.NowNanos())
+	}
+
+	/// Consumes one token at explicit monotonic timestamp `nowNanos`.
+	pub fun AllowAt(self, nowNanos: I64) -> Bool {
+		let allowed = box BoolSlot{ val: false }
+		self.mu.With((st) => {
+			if nowNanos > st.lastNanos {
+				let elapsed = nowNanos - st.lastNanos
+				if elapsed >= self.intervalNanos {
+					let added = elapsed / self.intervalNanos
+					if added >= self.capacity - st.tokens {
+						st.tokens = self.capacity
+						st.lastNanos = nowNanos
+					} else {
+						st.tokens += added
+						st.lastNanos += added * self.intervalNanos
+					}
+				}
+			}
+			if st.tokens > 0 {
+				st.tokens -= 1
+				allowed.val = true
+			}
+		})
+		allowed.val
 	}
 }
 
@@ -116,8 +202,8 @@ fun IsValidSubject(s: String) -> Bool {
 	true
 }
 
-fun JsonError(status: I64, reason: String, msg: String) -> http.Response {
-	var resp = http.Response.New(status, reason, "{\"error\":\"" + EscapeJson(msg) + "\"}")
+fun StaticJsonError(status: I64, reason: String, rawJson: String) -> http.Response {
+	var resp = http.Response.New(status, reason, rawJson)
 	resp.headers.Set("Content-Type", "application/json")
 	resp.headers.Set("X-Content-Type-Options", "nosniff")
 	resp
@@ -150,14 +236,31 @@ fun NewGateway(config: GatewayConfig) -> Gateway ! String {
 		resp
 	})
 
+	if config.rateLimitBurst > 0 && config.rateLimitPerSec > 0 {
+		let limiter = TokenBucket.New(config.rateLimitBurst, config.rateLimitPerSec)
+		r.Use((ctx: router.Context, next: router.Handler) => {
+			if ctx.path == "/health" || ctx.path == "/readyz" || ctx.path == "/metrics" {
+				return next(ctx)
+			}
+			if !limiter.Allow() {
+				var resp = StaticJsonError(429, "Too Many Requests", ERR_RATE_LIMITED)
+				resp.headers.Set("Retry-After", "1")
+				return resp
+			}
+			next(ctx)
+		})
+	}
+
 	let serviceJson = EscapeJson(config.serviceName)
+	let healthBody = "{\"status\":\"ok\",\"service\":\"" + serviceJson + "\"}"
+	let readyBody = "{\"status\":\"ready\",\"service\":\"" + serviceJson + "\"}"
 	r.Get("/health", (ctx: router.Context) => {
 		_ = ctx
-		http.Response.Json("{\"status\":\"ok\",\"service\":\"" + serviceJson + "\"}")
+		http.Response.Json(healthBody)
 	})
 	r.Get("/readyz", (ctx: router.Context) => {
 		_ = ctx
-		http.Response.Json("{\"status\":\"ready\",\"service\":\"" + serviceJson + "\"}")
+		http.Response.Json(readyBody)
 	})
 	r.Get("/metrics", (ctx: router.Context) => reg.HandleMetrics(ctx.req))
 	r.Get("/api/v1/items/:id", (ctx: router.Context) => {
@@ -168,17 +271,17 @@ fun NewGateway(config: GatewayConfig) -> Gateway ! String {
 	})
 	r.Post("/api/v1/echo", (ctx: router.Context) => {
 		if ctx.req.body.Len() > config.maxBodyBytes {
-			return JsonError(413, "Payload Too Large", "request body exceeds limit")
+			return StaticJsonError(413, "Payload Too Large", ERR_BODY_TOO_LARGE)
 		}
 		let auth = ctx.Header("Authorization")
 		let token = match jwt.ExtractBearer(auth) {
 			.Ok(t) => t
-			.Err(_) => return JsonError(401, "Unauthorized", "missing bearer token")
+			.Err(_) => return StaticJsonError(401, "Unauthorized", ERR_MISSING_BEARER)
 		}
 		let opts = jwt.VerifyOptions{ allowedAlgs: [.HS256]; validateTime: true }
 		let decoded = match jwt.Verify(token, config.secret, opts) {
 			.Ok(d) => d
-			.Err(_) => return JsonError(401, "Unauthorized", "invalid or expired token")
+			.Err(_) => return StaticJsonError(401, "Unauthorized", ERR_INVALID_TOKEN)
 		}
 		let sub = EscapeJson(decoded.claims.sub)
 		let body = EscapeJson(ctx.req.body)
@@ -187,11 +290,11 @@ fun NewGateway(config: GatewayConfig) -> Gateway ! String {
 	})
 	r.Get("/api/v1/token", (ctx: router.Context) => {
 		if !config.enableDemoToken {
-			return JsonError(403, "Forbidden", "demo token endpoint is disabled")
+			return StaticJsonError(403, "Forbidden", ERR_DEMO_DISABLED)
 		}
 		let sub = ctx.QueryParamOr("sub", "demo").Trim()
 		if !IsValidSubject(sub) {
-			return JsonError(400, "Bad Request", "invalid subject")
+			return StaticJsonError(400, "Bad Request", ERR_INVALID_SUBJECT)
 		}
 		let now = jwt.NowUnixSec()
 		let claims = jwt.Claims{

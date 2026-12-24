@@ -168,3 +168,48 @@ fun TestGatewayDemoTokenEchoAndSmartGzip(t: ^testing.Test) {
 	t.Assert(decodedText.Contains(bigPayload), "decoded body must echo full payload")
 	t.Assert(echoed.body.Len() < decodedText.Len(), "gzip response must shrink payload")
 }
+
+@Test
+fun TestTokenBucketAndGatewayRateLimit(t: ^testing.Test) {
+	// Deterministic bucket: capacity 2, refill 2 tokens/sec (500 ms interval).
+	let tb = TokenBucket.NewAt(2, 2, 1_000_000_000)
+	t.Assert(tb.AllowAt(1_000_000_000), "first burst token must be allowed")
+	t.Assert(tb.AllowAt(1_100_000_000), "second burst token must be allowed")
+	t.Assert(!tb.AllowAt(1_499_999_999), "depleted bucket must deny before refill interval")
+	// Partial elapsed time across calls must still accumulate cleanly.
+	t.Assert(tb.AllowAt(1_500_000_000), "one token must refill after 500 ms")
+	t.Assert(!tb.AllowAt(1_500_000_000), "only one token refilled at 500 ms")
+	// Clock moving backwards must not panic or grant phantom tokens.
+	t.Assert(!tb.AllowAt(1_200_000_000), "clock regression must not mint tokens")
+	// Long idle caps at bucket capacity.
+	t.Assert(tb.AllowAt(10_000_000_000), "idle refill token 1")
+	t.Assert(tb.AllowAt(10_000_000_000), "idle refill token 2")
+	t.Assert(!tb.AllowAt(10_000_000_000), "idle refill must cap at capacity")
+
+	var cfg = DefaultConfig()
+	cfg.rateLimitBurst = 2
+	cfg.rateLimitPerSec = 1
+	let gw = match NewGateway(cfg) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail("NewGateway failed: " + e)
+			return
+		}
+	}
+	t.Equal(gw.router.Dispatch(TestReq("GET", "/api/v1/items/a")).status, 200)
+	t.Equal(gw.router.Dispatch(TestReq("GET", "/api/v1/items/b")).status, 200)
+	let limited = gw.router.Dispatch(TestReq("GET", "/api/v1/items/c"))
+	t.Equal(limited.status, 429)
+	t.Equal(limited.headers.GetOr("Retry-After", ""), "1")
+	t.Equal(limited.headers.GetOr("Content-Type", ""), "application/json")
+	t.Equal(limited.headers.GetOr("X-Content-Type-Options", ""), "nosniff")
+	t.Equal(limited.body, ERR_RATE_LIMITED)
+	t.Assert(limited.headers.GetOr("X-Request-Id", "").Len() > 0, "429 must include X-Request-Id")
+
+	// Health, readiness, and metrics endpoints stay exempt from rate limiting.
+	t.Equal(gw.router.Dispatch(TestReq("GET", "/health")).status, 200)
+	t.Equal(gw.router.Dispatch(TestReq("GET", "/readyz")).status, 200)
+	let metrics = gw.router.Dispatch(TestReq("GET", "/metrics"))
+	t.Equal(metrics.status, 200)
+	t.Assert(metrics.body.Contains("gateway_http_errors_total"), "429 must increment error metric")
+}
