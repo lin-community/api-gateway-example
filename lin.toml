@@ -9,8 +9,8 @@ license = "Apache-2.0"
 
 [dependencies]
 "lin-community/dotenv" = ">=0.1.3"
-"lin-community/gzip" = ">=0.2.6"
-"lin-community/jwt" = ">=0.3.1"
-"lin-community/prometheus" = ">=0.1.7"
+"lin-community/gzip" = ">=0.3.0"
+"lin-community/jwt" = ">=0.4.0"
+"lin-community/prometheus" = ">=0.2.0"
 "lin-community/router" = ">=0.1.10"
-"lin-community/ulid" = ">=0.1.9"
+"lin-community/ulid" = ">=0.2.0"

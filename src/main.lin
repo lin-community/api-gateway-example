@@ -210,9 +210,18 @@ fun StaticJsonError(status: I64, reason: String, rawJson: String) -> http.Respon
 }
 
 fun NewGateway(config: GatewayConfig) -> Gateway ! String {
-	let reg = try prometheus.Registry.WithOptions("gateway", ["service": config.serviceName])
-	let requests = try reg.Counter("http_requests_total", "Total HTTP requests handled.")
-	let errors = try reg.Counter("http_errors_total", "Total HTTP responses with status >= 400.")
+	let reg = match prometheus.Registry.WithOptions("gateway", ["service": config.serviceName]) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e.ToString())
+	}
+	let requests = match reg.Counter("http_requests_total", "Total HTTP requests handled.") {
+		.Ok(v) => v
+		.Err(e) => return .Err(e.ToString())
+	}
+	let errors = match reg.Counter("http_errors_total", "Total HTTP responses with status >= 400.") {
+		.Ok(v) => v
+		.Err(e) => return .Err(e.ToString())
+	}
 	var r = router.Router.New()
 	r.Use(router.RecoverMiddleware())
 	if config.allowedOrigin != "" {

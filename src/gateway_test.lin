@@ -160,7 +160,7 @@ fun TestGatewayDemoTokenEchoAndSmartGzip(t: ^testing.Test) {
 	let decodedText = match gzip.GzipDecompressString(rawGzip) {
 		.Ok(v) => v
 		.Err(e) => {
-			t.Fail("gzip decompress failed: " + e)
+			t.Fail("gzip decompress failed: " + e.ToString())
 			return
 		}
 	}
